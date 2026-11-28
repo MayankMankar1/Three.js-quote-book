@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Quote Book — written by hand</title>
+  <meta name="description" content="An interactive 3D quote book. Type or speak a quote and a fountain pen writes it onto the page.">
+  <meta name="theme-color" content="#0b0806">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0806'/%3E%3Cpath d='M44 10 22 42l-2 10 9-6 22-32z' fill='%23d8ad55'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/three.module.js",
+        "three/addons/": "./vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="stage" aria-label="3D quote book"></div>
+
+  <div id="loader">
+    <div class="loader-title">Quote Book</div>
+    <div class="loader-sub">Opening the book&hellip;</div>
+  </div>
+
+  <header class="bar bar-left glass">
+    <button id="prevBtn" class="icon" aria-label="Previous pages" title="Previous pages (&larr;)">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
+    <div class="title-block">
+      <div class="eyebrow">Quote Book &middot; <span id="countLabel">0 quotes</span></div>
+      <div id="pageLabel" class="label">Title</div>
+    </div>
+    <button id="nextBtn" class="icon" aria-label="Next pages" title="Next pages (&rarr;)">
+      <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+    </button>
+  </header>
+
+  <div class="bar bar-right glass">
+    <button id="viewBtn" class="icon" aria-label="Whole book view" title="Whole book (O)">
+      <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+    </button>
+    <button id="soundBtn" class="icon" aria-label="Sound" aria-pressed="true">
+      <svg viewBox="0 0 24 24" class="on"><path d="M4 10v4h4l5 4V6L8 10H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>
+      <svg viewBox="0 0 24 24" class="off"><path d="M4 10v4h4l5 4V6L8 10H4zM17 9l5 6M22 9l-5 6"/></svg>
+    </button>
+    <button id="snapBtn" class="icon" aria-label="Save a picture" title="Save a picture">
+      <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+    </button>
+    <button id="menuBtn" class="icon" aria-label="More" title="More">
+      <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
+    </button>
+    <div id="menu" class="menu glass" hidden>
+      <button data-act="export">Export quotes (.json)</button>
+      <button data-act="import">Import quotes&hellip;</button>
+      <button data-act="tear">Tear out the last page</button>
+      <button data-act="clear" class="danger">Start a new book</button>
+    </div>
+  </div>
+
+  <form id="composer" class="composer glass" autocomplete="off">
+    <div class="compose-rows">
+      <div class="row quote-row">
+        <textarea id="quoteInput" rows="1" maxlength="700" placeholder="Paste or type a quote from X&hellip;" aria-label="Quote"></textarea>
+        <button type="button" id="micBtn" class="mic" aria-label="Speak a quote" aria-pressed="false" title="Speak a quote">
+          <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+        </button>
+      </div>
+      <div id="listenHint" class="listen-hint">Listening&hellip; end with &ldquo;quote by <em>name</em>&rdquo; to add the author.</div>
+      <div class="row meta-row">
+        <input id="authorInput" maxlength="60" placeholder="@handle or author" aria-label="Author or X handle">
+        <div class="hands" role="radiogroup" aria-label="Handwriting">
+          <button type="button" role="radio" data-hand="script" aria-checked="true">Script</button>
+          <button type="button" role="radio" data-hand="casual" aria-checked="false">Casual</button>
+          <button type="button" role="radio" data-hand="clean" aria-checked="false">Clean</button>
+        </div>
+        <button type="submit" id="writeBtn" class="write">
+          <svg viewBox="0 0 24 24"><path d="M15.5 4.5l4 4L9 19l-5 1 1-5z"/><path d="M13.5 6.5l4 4"/></svg>
+          <span>Write</span>
+        </button>
+      </div>
+    </div>
+    <div class="status-row">
+      <span class="ink-dot"></span>
+      <span id="statusText">The pen is writing&hellip;</span>
+      <div class="speeds" role="group" aria-label="Writing speed">
+        <button type="button" data-speed="1" aria-pressed="true">1&times;</button>
+        <button type="button" data-speed="2" aria-pressed="false">2&times;</button>
+        <button type="button" data-speed="4" aria-pressed="false">4&times;</button>
+      </div>
+      <button type="button" id="skipBtn" class="ghost">Finish now</button>
+      <div class="progress"><div id="progressBar"></div></div>
+    </div>
+  </form>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="importFile" accept="application/json,.json" hidden>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
