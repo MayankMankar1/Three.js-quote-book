@@ -23,11 +23,15 @@ A shared 3D book of **500 pages**, written by strangers on the internet. Anyone 
   - Paste an `x.com/…/status/…` link and the handle is filled in for you.
 - **Share your page.** When you're done, you get "You wrote page N" with **Share on X** and **Copy link**. Links like `#p137` open straight to that page.
 - **Get around 500 pages.** Use the arrows or ← → keys, click a page's outer edge, or click the page label (or press `G`) to jump to a number. The page stacks thicken and thin as you move through the book.
+- **Edit your page.** From the browser you wrote it on, tap **Edit** and the pen rewrites the page for everyone. The page header then shows "edited". You get up to 20 edits, at most one per minute, and every edit goes through the same filters as a new page.
 - **Moderation.** Anyone can report a page. A page reported from 5 different networks is hidden automatically, and it shows as "torn out" until you restore it.
+- **Admin panel.** Open `/#admin` and paste your admin key. From there you can tear out, restore or erase any page and review reported pages.
 
 ## Setup
 
-1. **Database.** In Supabase, open SQL Editor → New query, paste [`supabase/setup.sql`](supabase/setup.sql) and run it. It's safe to run again.
+1. **Database.** In Supabase SQL Editor, run [`supabase/setup.sql`](supabase/setup.sql), then [`supabase/002_admin_and_edits.sql`](supabase/002_admin_and_edits.sql).
+   - The second file prints your **admin key** once. Only a scrambled hash of it is stored, so keep a copy.
+   - Running `002` again gives you a new key, and the old one stops working.
 2. **Keys.** `src/backend.js` holds the project URL and the *publishable* key. That key is meant to be public, so it's safe in the browser. Never put a secret or `service_role` key in this repo.
 3. **Run locally.** There's no build step:
    ```bash
@@ -37,6 +41,12 @@ A shared 3D book of **500 pages**, written by strangers on the internet. Anyone 
 
 ### Moderating pages
 
+- **Admin panel:** go to https://quotegoalbook.vercel.app/#admin and unlock it with your key. You can then:
+  - **Tear out** a page (hide it) and **Restore** it later;
+  - **Erase forever**, which wipes the words from the database;
+  - review the list of reported pages.
+
+  The key stays only in that browser, and every action is checked by the database.
 - **Hide a page:** open the `pages` table in Supabase and set `hidden = true` for that row. It then shows as "This page was torn out." Set it back to `false` to restore it.
 - **Block more words:** run `insert into private.blocked_words values ('word', 'word');`. Use `'part'` as the second value to block the text anywhere inside a word.
 - **Nothing raw is stored.** For the limits, only salted hashes of browser IDs and IPs are kept, never the IPs themselves.
@@ -54,8 +64,10 @@ A shared 3D book of **500 pages**, written by strangers on the internet. Anyone 
 | `src/writer.js` | Steps the pen through strokes over time and draws the ink |
 | `src/paper.js` | Procedural paper, printed page furniture, per-page canvas textures |
 | `src/voice.js` | Speech recognition (English and Hindi) and spoken punctuation, author and goal |
-| `src/main.js` | Page turning, camera moves, live pages, the writing dock, sharing |
+| `src/main.js` | Page turning, camera moves, live pages, editing, the writing dock, sharing |
+| `src/admin.js` | Admin panel: unlock with the key, tear out, restore, erase, reported list |
 | `supabase/setup.sql` | Tables, row-level security, the write/report functions, limits and the word filter |
+| `supabase/002_admin_and_edits.sql` | Admin key and admin functions, `edit_my_page`, and sync info in `book_status` |
 
 ## Credits
 
