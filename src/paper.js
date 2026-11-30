@@ -151,7 +151,7 @@ function drawPrinted(g, page) {
   if (entry?.created_at) {
     g.font = `italic 22px ${SERIF}`;
     g.textAlign = 'right';
-    g.fillText((mine ? 'your page · ' : '') + formatDate(entry.created_at), right, 150);
+    g.fillText((mine ? 'your page · ' : '') + formatDate(entry.created_at) + (entry.edited_at ? ' · edited' : ''), right, 150);
     g.textAlign = 'left';
   }
   g.strokeStyle = 'rgba(111,96,76,0.28)';

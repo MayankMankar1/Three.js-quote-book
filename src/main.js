@@ -9,6 +9,7 @@ import { Writer } from './writer.js';
 import { Sound } from './audio.js';
 import { Voice, voiceSupported, tidySpeech, splitSpoken } from './voice.js';
 import * as api from './backend.js';
+import { setupAdmin } from './admin.js';
 import { pageToWorld, CAPACITY, stack, stackHeightsFor } from './config.js';
 
 const $ = (s) => document.querySelector(s);
@@ -22,6 +23,7 @@ const ui = {
   hands: [...document.querySelectorAll('[data-hand]')], hindiChip: $('#hindiChip'),
   status: $('#statusText'), speeds: [...document.querySelectorAll('[data-speed]')], skip: $('#skipBtn'), progress: $('#progressBar'),
   doneTitle: $('#doneTitle'), doneSub: $('#doneSub'), myPageBtn: $('#myPageBtn'), shareBtn: $('#shareBtn'), copyBtn: $('#copyBtn'),
+  editBtn: $('#editBtn'), cancelEdit: $('#cancelEditBtn'), writeLabel: $('#writeLabel'), fine: $('#fineText'),
   fullBtn: $('#fullBtn'), toast: $('#toast'), toastText: $('#toastText'), toastAction: $('#toastAction'),
   about: $('#about'),
 };
@@ -253,9 +255,9 @@ function updatePen(dt) {
 
 // ---------- the pen writes a page (yours, or someone else's live) ----------
 
-async function playPage(index, { own }) {
+async function playPage(index, { own, edited = false }) {
   busy = true;
-  setDock('writing', { own, index });
+  setDock('writing', { own, index, edited });
   // blank the page first so it turns into view empty, then the pen fills it
   const entry = book.pages.get(index);
   const page = pages.beginWriting(index, entry);
@@ -263,7 +265,7 @@ async function playPage(index, { own }) {
   await flipTo(Math.floor(index / 2));
   showSpread(spread);
   const side = index % 2 === 0 ? 'L' : 'R';
-  session = { page, side, index, own };
+  session = { page, side, index, own, edited };
   writer.start(page.layout.strokes, page.ink.getContext('2d'));
   penAnim.side = side;
   penTo('approach', 1.0);
@@ -272,7 +274,7 @@ async function playPage(index, { own }) {
 
 function finishSession() {
   if (!session) return;
-  const { own, index } = session;
+  const { own, index, edited } = session;
   pages.endWriting(session.page);
   session = null;
   sound.pen(false, 0);
@@ -280,17 +282,16 @@ function finishSession() {
   busy = false;
   updateNav();
   if (own) {
-    ui.quote.value = ui.goal.value = ui.author.value = '';
-    autosize();
+    endEdit();
     setDock('done');
-    toast(`Page ${index} is yours. Share it so others write theirs.`);
+    toast(edited ? `Page ${index} rewritten.` : `Page ${index} is yours. Share it so others write theirs.`);
   } else {
     setDock(baseDockState());
   }
   // pages that arrived while the pen was busy
   if (remoteQueue.length) {
     const queued = remoteQueue.splice(0);
-    if (queued.length === 1 && !own) playPage(queued[0], { own: false });
+    if (queued.length === 1 && !own) playPage(queued[0].n, { own: false, edited: queued[0].edited });
     else toast(`${queued.length} new page${queued.length > 1 ? 's were' : ' was'} written meanwhile.`, { action: { label: 'See latest', fn: () => goToPage(book.lastPage) } });
   }
 }
@@ -312,22 +313,69 @@ function skipWriting() {
   finishSession();
 }
 
-// ---------- live pages from other people ----------
+// ---------- keeping in sync with everyone else ----------
 
-function onRemotePage(row) {
-  if (!row || !row.page_no || book.pages.has(row.page_no) || row.hidden) return;
-  book.pages.set(row.page_no, row);
-  book.lastPage = Math.max(book.lastPage, row.page_no);
-  pages.refresh(row.page_no); pages.refresh(row.page_no + 1); pages.refresh(row.page_no - 1);
+let knownHidden = new Set();
+let lastEditSeen = null;
+const sameContent = (a, b) => a.quote === b.quote && (a.goal || null) === (b.goal || null) && (a.author || null) === (b.author || null) && a.hand === b.hand;
+
+// A page was written or edited by someone (Realtime or a catch-up poll).
+function onRow(row, { quiet = false } = {}) {
+  if (!row || !row.page_no) return;
+  const n = row.page_no;
+  if (row.hidden) { dropPage(n); return; }
+  const existing = book.pages.get(n);
+  const edited = !!(existing && row.edited_at && row.edited_at !== existing.edited_at);
+  if (existing && !edited) return;
+  if (row.edited_at && (!lastEditSeen || row.edited_at > lastEditSeen)) lastEditSeen = row.edited_at;
+  if (edited && (sameContent(existing, row) || (session && session.index === n))) { existing.edited_at = row.edited_at; return; }
+  book.pages.set(n, row);
+  knownHidden.delete(n);
+  book.lastPage = Math.max(book.lastPage, n);
+  pages.refresh(n); pages.refresh(n + 1); pages.refresh(n - 1);
   if (!busy) showSpread(spread);
   updateNav();
-  if (dockState === 'compose' && book.lastPage >= CAPACITY) setDock('full');
+  if (dockState === 'compose' && !editing && book.lastPage >= CAPACITY) setDock('full');
   else if (dockState === 'done') setDock('done');
-  if (busy) { remoteQueue.push(row.page_no); return; }
-  const near = Math.abs(Math.floor(row.page_no / 2) - spread) <= 1;
+  if (quiet) return;
+  if (busy) { remoteQueue.push({ n, edited }); return; }
+  const near = Math.abs(Math.floor(n / 2) - spread) <= 1;
   const composing = ui.composer.contains(document.activeElement) || ui.quote.value.trim();
-  if (near && !composing) playPage(row.page_no, { own: false });
-  else toast(`Someone just wrote page ${row.page_no}.`, { action: { label: 'Watch', fn: () => !busy && playPage(row.page_no, { own: false }) } });
+  if (near && !composing) playPage(n, { own: false, edited });
+  else toast(`Someone just ${edited ? 'edited' : 'wrote'} page ${n}.`, { action: { label: 'Watch', fn: () => !busy && playPage(n, { own: false, edited }) } });
+}
+
+// A page was torn out (by you as admin, or by reports).
+function dropPage(n) {
+  knownHidden.add(n);
+  if (!book.pages.has(n) || (session && session.index === n)) return;
+  book.pages.delete(n);
+  pages.refresh(n);
+  if (!busy) showSpread(spread);
+  if (dockState === 'done') setDock('done');
+}
+
+// Every poll: catch up on pages, edits and torn-out pages Realtime may have missed.
+async function onStatus(s) {
+  if (!s) return;
+  if (s.last_page > book.lastPage) {
+    const after = book.lastPage;
+    book.lastPage = s.last_page;
+    (await api.fetchPages(after)).forEach((r) => onRow(r));
+    pages.refreshAll(); if (!busy) showSpread(spread); updateNav();
+  }
+  if (Array.isArray(s.hidden)) {
+    const hidden = new Set(s.hidden);
+    for (const n of hidden) dropPage(n);
+    const restored = [...knownHidden].filter((n) => !hidden.has(n));
+    knownHidden = hidden;
+    if (restored.length) (await api.fetchPagesIn(restored)).forEach((r) => onRow(r, { quiet: true }));
+  }
+  if (s.last_edit && (!lastEditSeen || s.last_edit > lastEditSeen)) {
+    const rows = await api.fetchEditedSince(lastEditSeen || '1970-01-01T00:00:00Z');
+    lastEditSeen = s.last_edit;
+    rows.forEach((r) => onRow(r));
+  }
 }
 
 // ---------- the dock (composer / writing status / your page / full) ----------
@@ -342,10 +390,12 @@ function setDock(state, info = {}) {
   dockState = state;
   ui.dock.dataset.state = state;
   if (state === 'writing') {
-    ui.status.textContent = info.own ? 'The pen is writing your page…' : `Someone is writing page ${info.index}…`;
+    ui.status.textContent = info.own
+      ? (info.edited ? 'The pen is rewriting your page…' : 'The pen is writing your page…')
+      : (info.edited ? `Page ${info.index} is being rewritten…` : `Someone is writing page ${info.index}…`);
     ui.progress.style.transform = 'scaleX(0)';
   } else if (state === 'sending') {
-    ui.status.textContent = 'Finding your page…';
+    ui.status.textContent = editing ? 'Saving your edit…' : 'Finding your page…';
   } else if (state === 'done') {
     ui.doneTitle.textContent = `You wrote page ${book.myPage}`;
     ui.doneSub.textContent = pagesLeft() ? `${pagesLeft()} pages left. Share it so others write theirs.` : 'The book is full — every page is written.';
@@ -397,6 +447,36 @@ ui.composer.addEventListener('focusout', () => setTimeout(() => {
   if (!ui.composer.contains(document.activeElement) && !ui.quote.value.trim() && !ui.goal.value.trim() && !ui.author.value.trim()) ui.composer.classList.remove('expanded');
 }, 150));
 
+// ---------- editing your own page ----------
+
+let editing = false;
+function startEdit() {
+  const entry = book.pages.get(book.myPage);
+  if (!entry) return toast(knownHidden.has(book.myPage) ? api.messageFor('page_hidden') : 'Your page isn\u2019t loaded yet \u2014 try again in a moment.');
+  editing = true;
+  ui.quote.value = entry.quote || '';
+  ui.goal.value = entry.goal || '';
+  ui.author.value = entry.author || '';
+  if (['script', 'caveat', 'cedarville', 'oswald'].includes(entry.hand)) setHand(entry.hand);
+  ui.composer.classList.add('editing', 'expanded');
+  ui.writeLabel.textContent = 'Rewrite my page';
+  ui.fine.textContent = `Editing page ${book.myPage} \u00B7 everyone sees the change`;
+  setDock('compose');
+  autosize();
+  goToPage(book.myPage);
+  ui.quote.focus();
+}
+function endEdit() {
+  editing = false;
+  ui.quote.value = ui.goal.value = ui.author.value = '';
+  ui.composer.classList.remove('editing');
+  ui.writeLabel.textContent = 'Write my page';
+  ui.fine.textContent = 'One page each \u00B7 public \u00B7 you can edit it later from this browser';
+  autosize();
+}
+ui.editBtn.addEventListener('click', startEdit);
+ui.cancelEdit.addEventListener('click', () => { endEdit(); ui.composer.classList.remove('expanded'); setDock(baseDockState()); });
+
 // Mirror the server's cleanup so the page you see is exactly what everyone sees.
 const cleanBody = (t, max) => [...t.replace(/[ \t\r]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()].slice(0, max).join('');
 
@@ -415,6 +495,22 @@ ui.composer.addEventListener('submit', async (e) => {
   sound.unlock();
   busy = true;
   setDock('sending');
+  if (editing) {
+    try {
+      const n = await api.editMyPage({ quote, goal, author, hand: h });
+      const prev = book.pages.get(n) || {};
+      book.pages.set(n, { ...prev, page_no: n, quote, goal: goal || null, author: author || null, hand: h, lang: h === 'kalam' ? 'hi' : 'en', edited_at: new Date().toISOString() });
+      history.replaceState(null, '', '#p' + n);
+      busy = false;
+      await playPage(n, { own: true, edited: true });
+    } catch (err) {
+      busy = false;
+      toast(err.message || 'Something went wrong.', { ms: 5200 });
+      if (err.code === 'page_hidden' || err.code === 'no_page_to_edit' || err.code === 'edit_limit') { endEdit(); setDock(baseDockState()); }
+      else setDock('compose');
+    }
+    return;
+  }
   try {
     const n = await api.writePage({ quote, goal, author, hand: h });
     const entry = { page_no: n, quote, goal: goal || null, author: author || null, hand: h, lang: h === 'kalam' ? 'hi' : 'en', created_at: new Date().toISOString() };
@@ -508,6 +604,7 @@ ui.menu.addEventListener('click', async (e) => {
   else if (act === 'latest') goToPage(book.lastPage || 0);
   else if (act === 'next') goToPage(Math.min(book.lastPage + 1, CAPACITY));
   else if (act === 'about') ui.about.showModal();
+  else if (act === 'admin') adminUi.open();
   else if (act === 'report') reportFlow();
 });
 ui.about.addEventListener('click', (e) => { if (e.target === ui.about || e.target.closest('[data-close]')) ui.about.close(); });
@@ -637,7 +734,25 @@ function hashPage() {
   const m = location.hash.match(/^#p(\d{1,3})$/);
   return m ? parseInt(m[1], 10) : null;
 }
-window.addEventListener('hashchange', () => { const n = hashPage(); if (n != null && !busy) goToPage(n); });
+window.addEventListener('hashchange', () => {
+  if (location.hash === '#admin') { history.replaceState(null, '', location.pathname); adminUi.open(); return; }
+  const n = hashPage(); if (n != null && !busy) goToPage(n);
+});
+
+// ---------- admin ----------
+
+const adminUi = setupAdmin({
+  toast,
+  goToPage: (n) => goToPage(n),
+  currentPage: () => {
+    if (currentView === 'L') return 2 * spread;
+    if (currentView === 'R') return 2 * spread + 1;
+    return book.pages.has(2 * spread + 1) ? 2 * spread + 1 : 2 * spread;
+  },
+  onHidden: (n) => dropPage(n),
+  onErased: (n) => dropPage(n),
+  onRestored: (row) => { if (row) { knownHidden.delete(row.page_no); onRow({ ...row, hidden: false }, { quiet: true }); } },
+});
 
 // ---------- loop ----------
 
@@ -661,7 +776,12 @@ async function loadBook() {
   const [status, rows] = await Promise.all([api.bookStatus(), api.fetchPages(0)]);
   book.lastPage = status.last_page || 0;
   book.myPage = status.my_page ?? null;
-  for (const r of rows) book.pages.set(r.page_no, r);
+  knownHidden = new Set(status.hidden || []);
+  lastEditSeen = status.last_edit || null;
+  for (const r of rows) {
+    book.pages.set(r.page_no, r);
+    if (r.edited_at && (!lastEditSeen || r.edited_at > lastEditSeen)) lastEditSeen = r.edited_at;
+  }
 }
 
 async function boot() {
@@ -700,8 +820,9 @@ async function boot() {
       catch {}
     }, 8000);
   }
-  api.subscribePages(onRemotePage, () => book.lastPage);
-  window.__quoteBook = { goToPage, flipTo, goView, onRemotePage, get spread() { return spread; }, get book() { return book; }, writer, skipWriting };
+  api.subscribePages({ onRow, onStatus });
+  if (location.hash === '#admin') { history.replaceState(null, '', location.pathname); adminUi.open(); }
+  window.__quoteBook = { goToPage, flipTo, goView, onRow, onStatus, get spread() { return spread; }, get book() { return book; }, writer, skipWriting };
 }
 
 boot().catch((err) => {

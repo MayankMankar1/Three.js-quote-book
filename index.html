@@ -67,6 +67,7 @@
       <button data-act="next">Next empty page</button>
       <button data-act="report">Report a page&hellip;</button>
       <button data-act="about">About this book</button>
+      <button data-act="admin" class="admin-only">Admin panel</button>
     </div>
   </div>
 
@@ -99,10 +100,11 @@
         </div>
       </div>
       <div class="row submit-row">
-        <span class="fine">One page each &middot; it&rsquo;s permanent and public</span>
+        <span class="fine" id="fineText">One page each &middot; public &middot; you can edit it later from this browser</span>
+        <button type="button" id="cancelEditBtn" class="ghost">Cancel</button>
         <button type="submit" id="writeBtn" class="write">
           <svg viewBox="0 0 24 24"><path d="M15.5 4.5l4 4L9 19l-5 1 1-5z"/><path d="M13.5 6.5l4 4"/></svg>
-          <span>Write my page</span>
+          <span id="writeLabel">Write my page</span>
         </button>
       </div>
     </form>
@@ -126,6 +128,7 @@
       </div>
       <div class="done-actions">
         <button type="button" id="myPageBtn" class="ghost">My page</button>
+        <button type="button" id="editBtn" class="ghost">Edit</button>
         <button type="button" id="copyBtn" class="ghost">Copy link</button>
         <button type="button" id="shareBtn" class="write">
           <svg viewBox="0 0 24 24" class="x-logo"><path d="M4 4l16 16M20 4L4 20" /></svg>
@@ -151,9 +154,36 @@
   <dialog id="about" class="about glass">
     <h2>A book of 500 pages</h2>
     <p>Anyone with the link can write <strong>one page</strong>: a quote you live by, a goal, and your name if you like. A fountain pen writes it into the book by hand, and everyone who has the book open watches it happen.</p>
-    <p>Pages are permanent and public. Links and hateful words are blocked, and pages reported by several people are hidden until they&rsquo;re reviewed.</p>
+    <p>Pages are public. You can edit yours later from the same browser you wrote it on. Links and hateful words are blocked, and pages reported by several people are hidden until they&rsquo;re reviewed.</p>
     <p class="small">To keep it one page each, we store a scrambled code for your browser and network &mdash; never your IP address itself. No accounts, no tracking.</p>
     <button type="button" class="write" data-close>Close</button>
+  </dialog>
+
+  <dialog id="adminLogin" class="about glass">
+    <h2>Admin</h2>
+    <p class="small">Paste the admin key that the Supabase SQL editor printed. It stays in this browser only.</p>
+    <form id="adminLoginForm" class="admin-login">
+      <input id="adminKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Admin key" aria-label="Admin key">
+      <button type="submit" class="write">Unlock</button>
+    </form>
+    <button type="button" class="ghost" data-close>Cancel</button>
+  </dialog>
+
+  <dialog id="adminPanel" class="about admin glass">
+    <div class="admin-head"><h2>Admin</h2><button type="button" class="ghost" data-close>Close</button></div>
+    <section>
+      <label class="admin-page">Page <input id="adminPageInput" inputmode="numeric" maxlength="3" aria-label="Page number"></label>
+      <div id="adminPreview" class="admin-preview"></div>
+      <div class="admin-actions">
+        <button type="button" class="ghost" data-a="go">Go to page</button>
+        <button type="button" class="ghost" data-a="hide">Tear out</button>
+        <button type="button" class="ghost" data-a="restore">Restore</button>
+        <button type="button" class="ghost danger" data-a="erase">Erase forever</button>
+      </div>
+    </section>
+    <section><h3>Reported</h3><div id="adminReported" class="admin-list"></div></section>
+    <section><h3>Torn out</h3><div id="adminHidden" class="admin-list"></div></section>
+    <button type="button" id="adminLock" class="ghost">Lock admin on this browser</button>
   </dialog>
 
   <script type="module" src="src/main.js"></script>

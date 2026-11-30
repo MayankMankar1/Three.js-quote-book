@@ -9,7 +9,7 @@ export const SUPABASE_KEY = 'sb_publishable_AxCKFmWTtMz7jbYUkIr-Dg_MyxEYcNC';
 const REALTIME_MODULE = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 
 const headers = { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' };
-const PAGE_FIELDS = 'page_no,quote,goal,author,hand,lang,created_at';
+const PAGE_FIELDS = 'page_no,quote,goal,author,hand,lang,created_at,edited_at';
 
 export class BookError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -75,26 +75,50 @@ export function writePage({ quote, goal, author, hand }) {
   });
 }
 
+export function editMyPage({ quote, goal, author, hand }) {
+  return call('/rest/v1/rpc/edit_my_page', {
+    method: 'POST',
+    body: { p_device: deviceId(), p_quote: quote, p_goal: goal || null, p_author: author || null, p_hand: hand },
+  });
+}
+
+export function fetchPagesIn(list) {
+  if (!list.length) return Promise.resolve([]);
+  return call(`/rest/v1/pages?select=${PAGE_FIELDS}&page_no=in.(${list.map(Number).join(',')})&order=page_no.asc`);
+}
+
+export function fetchEditedSince(iso) {
+  return call(`/rest/v1/pages?select=${PAGE_FIELDS}&edited_at=gt.${encodeURIComponent(iso)}&order=page_no.asc`);
+}
+
+// ---- admin (every call carries the admin key; checked in the database) ----
+export const admin = {
+  check: (key) => call('/rest/v1/rpc/admin_check', { method: 'POST', body: { p_key: key } }),
+  setHidden: (key, page, hidden) => call('/rest/v1/rpc/admin_set_hidden', { method: 'POST', body: { p_key: key, p_page: page, p_hidden: hidden } }),
+  erase: (key, page) => call('/rest/v1/rpc/admin_erase', { method: 'POST', body: { p_key: key, p_page: page } }),
+  getPage: (key, page) => call('/rest/v1/rpc/admin_get_page', { method: 'POST', body: { p_key: key, p_page: page } }),
+  overview: (key) => call('/rest/v1/rpc/admin_overview', { method: 'POST', body: { p_key: key } }),
+};
+
 export function reportPage(pageNo) {
   return call('/rest/v1/rpc/report_page', { method: 'POST', body: { p_page: pageNo, p_device: deviceId() } });
 }
 
 /**
- * Call onPage(row) for every page written by anyone, as it happens.
- * Uses Realtime when available and always polls slowly as a safety net.
+ * Keep the book in sync. onRow(row) is called for every page written or edited
+ * by anyone (Realtime); onStatus(status) gets book_status on every poll, so the
+ * app can catch up on missed pages, edits and torn-out pages.
  */
-export function subscribePages(onPage, getLastPage) {
+export function subscribePages({ onRow, onStatus }) {
   let stopped = false;
   let channel = null, client = null;
 
   const poll = async () => {
     if (stopped) return;
-    try {
-      const status = await bookStatus();
-      if (status.last_page > getLastPage()) (await fetchPages(getLastPage())).forEach(onPage);
-    } catch { /* offline: try again next tick */ }
+    try { await onStatus(await bookStatus()); } catch { /* offline: try again next tick */ }
   };
   let pollTimer = setInterval(poll, 45000);
+  const fallback = () => { clearInterval(pollTimer); pollTimer = setInterval(poll, 15000); };
 
   (async () => {
     try {
@@ -103,20 +127,14 @@ export function subscribePages(onPage, getLastPage) {
       client = createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: false } });
       channel = client
         .channel('pages-live')
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'pages' }, (payload) => onPage(payload.new))
-        .subscribe((status) => {
-          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-            clearInterval(pollTimer);
-            pollTimer = setInterval(poll, 15000); // realtime unavailable: poll faster
-          }
-        });
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'pages' }, (p) => onRow(p.new))
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'pages' }, (p) => onRow(p.new))
+        .subscribe((status) => { if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') fallback(); });
     } catch {
-      clearInterval(pollTimer);
-      pollTimer = setInterval(poll, 15000);
+      fallback();
     }
   })();
 
-  // catch up when the tab comes back to the foreground
   const onVisible = () => { if (document.visibilityState === 'visible') poll(); };
   document.addEventListener('visibilitychange', onVisible);
 
