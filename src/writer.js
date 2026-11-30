@@ -1,6 +1,6 @@
 // Drives the pen through a list of strokes: draws ink as it goes, lifts between strokes.
 
-import { pointAt, drawStrokeRange } from './handwriting.js';
+import { strokePoint, drawStroke } from './handwriting.js';
 
 const BASE_SPEED = 1500; // canvas px per second at 1×
 
@@ -11,6 +11,7 @@ export class Writer {
   }
 
   start(strokes, inkCtx) {
+    this.speedMul = this.speedMul || 1;
     this.strokes = strokes;
     this.ink = inkCtx;
     this.events = [];
@@ -19,7 +20,7 @@ export class Writer {
       this.events.push({ type: 'draw', s, len: s.len });
       const next = strokes[i + 1];
       if (!next) return;
-      pointAt(s, s.len, tmpA); pointAt(next, 0, tmpB);
+      strokePoint(s, s.len, tmpA); strokePoint(next, 0, tmpB);
       const dist = Math.hypot(tmpB.x - tmpA.x, tmpB.y - tmpA.y);
       if (dist < 2.5) return; // joined script: keep the nib down
       const lift = Math.min(1, 0.35 + dist / 260);
@@ -28,7 +29,7 @@ export class Writer {
     this.i = 0; this.prog = 0;
     this.active = this.events.length > 0;
     this.tip = { x: 0, y: 0 };
-    if (strokes.length) pointAt(strokes[0], 0, this.tip);
+    if (strokes.length) strokePoint(strokes[0], 0, this.tip);
     this.lift = 0; this.down = false; this.speed = 0;
     this.drawn = 0; this.total = strokes.reduce((a, s) => a + s.len, 0);
   }
@@ -49,10 +50,10 @@ export class Writer {
         const need = ev.len - this.prog;
         const can = remaining * speed;
         const step = Math.min(need, can);
-        merge(drawStrokeRange(this.ink, ev.s, this.prog, this.prog + step));
+        merge(drawStroke(this.ink, ev.s, this.prog, this.prog + step));
         this.prog += step; this.drawn += step; moved += step;
         remaining -= step / speed;
-        pointAt(ev.s, this.prog, this.tip);
+        strokePoint(ev.s, this.prog, this.tip);
         this.lift = 0; this.down = true;
         if (this.prog >= ev.len - 1e-3) { this.i++; this.prog = 0; }
         else remaining = 0;
@@ -80,11 +81,11 @@ export class Writer {
     let dirty = [0, 0, 1e5, 1e5];
     for (; this.i < this.events.length; this.i++) {
       const ev = this.events[this.i];
-      if (ev.type === 'draw') drawStrokeRange(this.ink, ev.s, this.prog, ev.len);
+      if (ev.type === 'draw') drawStroke(this.ink, ev.s, this.prog, ev.len);
       this.prog = 0;
     }
     const last = this.strokes[this.strokes.length - 1];
-    if (last) pointAt(last, last.len, this.tip);
+    if (last) strokePoint(last, last.len, this.tip);
     this.active = false; this.down = false; this.lift = 0; this.drawn = this.total;
     return dirty;
   }

@@ -3,7 +3,7 @@
 
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { PAGE_W, PAGE_H, COVER_T, STACK_H, GUTTER, surfaceY } from './config.js';
+import { PAGE_W, PAGE_H, COVER_T, GUTTER, STACK_MIN, STACK_TOTAL, stack, surfaceY } from './config.js';
 
 const SEGS = 72;
 const sAt = (i) => Math.pow(i / SEGS, 1.45); // denser near the spine where the curve is tight
@@ -48,7 +48,7 @@ function pageSurfaceGeometry(side) {
   const pos = [], uv = [], idx = [];
   for (let i = 0; i <= SEGS; i++) {
     const s = sAt(i);
-    const x = sign * (GUTTER + s * PAGE_W), y = surfaceY(s);
+    const x = sign * (GUTTER + s * PAGE_W), y = surfaceY(s, side);
     const u = side === 'R' ? s : 1 - s;
     pos.push(x, y, -PAGE_H / 2, x, y, PAGE_H / 2);
     uv.push(u, 1, u, 0);
@@ -70,12 +70,12 @@ function stackGeometry(side) {
   const sign = side === 'R' ? 1 : -1;
   const pos = [], uv = [], idx = [];
   const base = COVER_T;
-  const hFrac = (y) => (y - base) / (STACK_H + 0.01);
+  const hFrac = (y) => (y - base) * 14;
   for (const zc of [-PAGE_H / 2, PAGE_H / 2]) {
     const start = pos.length / 3;
     for (let i = 0; i <= SEGS; i++) {
       const s = sAt(i);
-      const x = sign * (GUTTER + s * PAGE_W), top = surfaceY(s) - 0.0008;
+      const x = sign * (GUTTER + s * PAGE_W), top = surfaceY(s, side) - 0.0008;
       pos.push(x, base, zc, x, top, zc);
       uv.push(s * 4, 0, s * 4, hFrac(top));
     }
@@ -85,7 +85,7 @@ function stackGeometry(side) {
     }
   }
   // fore-edge
-  const xe = sign * (GUTTER + PAGE_W), te = surfaceY(1) - 0.0008;
+  const xe = sign * (GUTTER + PAGE_W), te = surfaceY(1, side) - 0.0008;
   const s0 = pos.length / 3;
   pos.push(xe, base, -PAGE_H / 2, xe, te, -PAGE_H / 2, xe, base, PAGE_H / 2, xe, te, PAGE_H / 2);
   uv.push(0, 0, 0, hFrac(te), 6, 0, 6, hFrac(te));
@@ -121,8 +121,6 @@ class TurningPage {
     this.front = new THREE.Mesh(this.frontGeo, frontMat);
     this.back = new THREE.Mesh(this.backGeo, backMat);
     for (const m of [this.front, this.back]) { m.castShadow = true; m.receiveShadow = true; m.visible = false; }
-    this.rest = [];
-    for (let i = 0; i <= SEGS; i++) { const s = sAt(i); this.rest.push({ x: GUTTER + s * PAGE_W, y: surfaceY(s) }); }
     this.pivotY = COVER_T + 0.008;
   }
 
@@ -142,9 +140,9 @@ class TurningPage {
       if (i > 0) { cx += Math.cos(phi) * ds; cy += Math.sin(phi) * ds; } else { cx = GUTTER * Math.cos(theta); }
       prevS = s;
       // blend toward the resting page shape near the two ends of the turn
-      const r = this.rest[i];
+      const rx = GUTTER + s * PAGE_W;
       const lift = 0.0025;
-      const restR = { x: r.x, y: r.y + lift }, restL = { x: -r.x, y: r.y + lift };
+      const restR = { x: rx, y: surfaceY(s, 'R') + lift }, restL = { x: -rx, y: surfaceY(s, 'L') + lift };
       const flatR = { x: GUTTER + s * PAGE_W, y: this.pivotY }, flatL = { x: -(GUTTER + s * PAGE_W), y: this.pivotY };
       const dx = ((restR.x - flatR.x) * (1 - t) + (restL.x - flatL.x) * t) * flat;
       const dy = ((restR.y - flatR.y) * (1 - t) + (restL.y - flatL.y) * t) * flat;
@@ -194,9 +192,11 @@ export class Book {
 
     // page stacks
     const edgeMat = new THREE.MeshStandardMaterial({ map: pageEdgeTexture(), color: 0xf4ead6, roughness: 0.95, side: THREE.DoubleSide });
+    this.stacks = {};
     for (const side of ['L', 'R']) {
       const st = new THREE.Mesh(stackGeometry(side), edgeMat);
       st.castShadow = st.receiveShadow = true;
+      this.stacks[side] = st;
       this.group.add(st);
     }
 
@@ -214,7 +214,20 @@ export class Book {
     this.turning = new TurningPage(this.turnFrontMat, this.turnBackMat);
     this.group.add(this.turning.front, this.turning.back);
 
-    this.group.add(this.makeRibbon());
+    this.ribbon = this.makeRibbon();
+    this.group.add(this.ribbon);
+  }
+
+  // Thicken / thin the two page stacks (how far into the book we are).
+  setStackHeights(hL, hR) {
+    if (Math.abs(stack.L - hL) < 1e-5 && Math.abs(stack.R - hR) < 1e-5) return;
+    stack.L = hL; stack.R = hR;
+    const swap = (mesh, geo) => { mesh.geometry.dispose(); mesh.geometry = geo; };
+    swap(this.left, pageSurfaceGeometry('L'));
+    swap(this.right, pageSurfaceGeometry('R'));
+    swap(this.stacks.L, stackGeometry('L'));
+    swap(this.stacks.R, stackGeometry('R'));
+    swap(this.ribbon, this.makeRibbon(true));
   }
 
   setSpread(leftTex, rightTex) {
@@ -223,7 +236,7 @@ export class Book {
   }
 
   // Satin ribbon lying in the gutter and hanging off the bottom edge.
-  makeRibbon() {
+  makeRibbon(geometryOnly = false) {
     const pts = [];
     const x = 0.05;
     const on = (px, pz) => new THREE.Vector3(px, surfaceY(px - GUTTER) + 0.0015, pz);
@@ -248,6 +261,7 @@ export class Book {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setIndex(idx); g.computeVertexNormals();
+    if (geometryOnly) return g;
     const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0x7d1414, roughness: 0.38, metalness: 0.05, side: THREE.DoubleSide }));
     m.castShadow = true; m.receiveShadow = true;
     return m;

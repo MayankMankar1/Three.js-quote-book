@@ -2,8 +2,8 @@
 // the ink layer the pen writes into. Each page becomes a THREE.CanvasTexture.
 
 import * as THREE from 'three';
-import { CANVAS_W as W, CANVAS_H as H, MARGIN, SERIF } from './config.js';
-import { layoutQuote, drawAllStrokes, hashString } from './handwriting.js';
+import { CANVAS_W as W, CANVAS_H as H, MARGIN, SERIF, CAPACITY } from './config.js';
+import { layoutPage, pageBoxes, hashString } from './handwriting.js';
 
 const PRINT = '#5e503e';
 const bases = {};
@@ -103,16 +103,16 @@ function formatDate(iso) {
 
 // Printed parts of a page (everything that is not handwritten).
 function drawPrinted(g, page) {
-  const { index, side, quote, hint } = page;
-  const left = side === 'R' ? MARGIN.inner : MARGIN.outer;
-  const right = W - (side === 'R' ? MARGIN.outer : MARGIN.inner);
-  const mid = (left + right) / 2;
+  const { index, side, entry, hint, torn, mine } = page;
+  const boxes = pageBoxes(side, false);
+  const left = boxes.left, right = boxes.right, mid = (left + right) / 2;
   g.textBaseline = 'alphabetic';
+  g.textAlign = 'left';
 
   if (index === 0) {
     g.fillStyle = PRINT;
     g.font = `500 22px ${SERIF}`;
-    spaced(g, 'A COMMONPLACE BOOK', mid, 330, 6, 'center');
+    spaced(g, `A BOOK OF ${CAPACITY} PAGES`, mid, 330, 6, 'center');
     g.fillStyle = '#2c2219';
     g.textAlign = 'center';
     g.font = `italic 150px ${SERIF}`;
@@ -123,10 +123,23 @@ function drawPrinted(g, page) {
     ornament(g, mid, 668, 150);
     g.fillStyle = PRINT;
     g.font = `italic 30px ${SERIF}`;
-    g.fillText('Lines I liked on X,', mid, 770);
-    g.fillText('written down by hand.', mid, 812);
+    g.fillText('Written by strangers on the internet,', mid, 770);
+    g.fillText('one page each — a line, and a goal.', mid, 812);
     g.font = `500 20px ${SERIF}`;
     spaced(g, `VOLUME I · ${new Date().getFullYear()}`, mid, H - 196, 5, 'center');
+    g.textAlign = 'left';
+    return;
+  }
+
+  if (index > CAPACITY) {
+    g.fillStyle = '#2c2219';
+    g.textAlign = 'center';
+    g.font = `italic 96px ${SERIF}`;
+    g.fillText('Fin.', mid, H * 0.42);
+    ornament(g, mid, H * 0.42 + 60, 110);
+    g.fillStyle = PRINT;
+    g.font = `italic 28px ${SERIF}`;
+    g.fillText(`${CAPACITY} pages, written by strangers.`, mid, H * 0.42 + 130);
     g.textAlign = 'left';
     return;
   }
@@ -134,16 +147,26 @@ function drawPrinted(g, page) {
   // running header: entry number + date
   g.fillStyle = PRINT;
   g.font = `500 21px ${SERIF}`;
-  spaced(g, `Nº ${String(index).padStart(2, '0')}`, left, 150, 3, 'left');
-  if (quote?.date) {
+  spaced(g, `Nº ${String(index).padStart(3, '0')}`, left, 150, 3, 'left');
+  if (entry?.created_at) {
     g.font = `italic 22px ${SERIF}`;
     g.textAlign = 'right';
-    g.fillText(formatDate(quote.date), right, 150);
+    g.fillText((mine ? 'your page · ' : '') + formatDate(entry.created_at), right, 150);
     g.textAlign = 'left';
   }
   g.strokeStyle = 'rgba(111,96,76,0.28)';
   g.lineWidth = 1.2;
   g.beginPath(); g.moveTo(left, 170); g.lineTo(right, 170); g.stroke();
+
+  // "My goal" label above the goal box
+  if (entry?.goal) {
+    const y = pageBoxes(side, true).goalLabelY;
+    g.fillStyle = PRINT;
+    g.font = `500 18px ${SERIF}`;
+    spaced(g, 'MY GOAL', left, y, 4, 'left');
+    g.strokeStyle = 'rgba(111,96,76,0.3)';
+    g.beginPath(); g.moveTo(left + 120, y - 6); g.lineTo(left + 220, y - 6); g.stroke();
+  }
 
   // folio
   g.fillStyle = PRINT;
@@ -151,41 +174,55 @@ function drawPrinted(g, page) {
   g.textAlign = 'center';
   g.fillText(String(index), mid, H - 104);
 
-  if (hint) {
+  if (torn) {
+    g.fillStyle = 'rgba(111,96,76,0.6)';
+    g.font = `italic 32px ${SERIF}`;
+    g.fillText('This page was torn out.', mid, H * 0.45);
+  } else if (hint) {
     g.fillStyle = 'rgba(111,96,76,0.55)';
     g.font = `italic 34px ${SERIF}`;
-    g.fillText('This page is waiting.', mid, H * 0.44);
-    g.font = `italic 24px ${SERIF}`;
-    g.fillText('Type or speak a quote below —', mid, H * 0.44 + 48);
-    g.fillText('the pen will write it here.', mid, H * 0.44 + 82);
+    if (mine) {
+      g.fillText('This page is waiting', mid, H * 0.43);
+      g.fillText('for the next person.', mid, H * 0.43 + 44);
+      g.font = `italic 24px ${SERIF}`;
+      g.fillText('Share the book so someone writes here.', mid, H * 0.43 + 96);
+    } else {
+      g.fillText('This page is waiting for you.', mid, H * 0.44);
+      g.font = `italic 24px ${SERIF}`;
+      g.fillText('Write a line you live by, and a goal —', mid, H * 0.44 + 48);
+      g.fillText('the pen will put it here.', mid, H * 0.44 + 82);
+    }
   }
   g.textAlign = 'left';
 }
 
 export class PageStore {
-  constructor(renderer, hands) {
-    this.hands = hands;
+  constructor(renderer, script) {
+    this.script = script;
+    this.book = { pages: new Map(), lastPage: 0, myPage: null };
     this.cache = new Map(); // index -> page
     this.maxCached = 10;
     this.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     this.scratch = document.createElement('canvas');
     this.scratch.width = W; this.scratch.height = H;
-    this.quotes = [];
   }
-
-  setQuotes(quotes) { this.quotes = quotes; }
 
   sideOf(index) { return index % 2 === 0 ? 'L' : 'R'; }
 
   pageInfo(index) {
-    const quote = index >= 1 ? this.quotes[index - 1] : null;
-    return { index, side: this.sideOf(index), quote, hint: index >= 1 && !quote && index === this.quotes.length + 1 };
+    const { pages, lastPage, myPage } = this.book;
+    const entry = index >= 1 ? pages.get(index) || null : null;
+    return {
+      index, side: this.sideOf(index), entry,
+      torn: index >= 1 && index <= CAPACITY && !entry && index <= lastPage,
+      hint: index >= 1 && index <= CAPACITY && !entry && index === lastPage + 1,
+      mine: myPage != null && (myPage === index || (!entry && index === lastPage + 1)),
+    };
   }
 
-  // Strokes for a stored quote on its page (deterministic per quote).
-  layoutFor(index, quote) {
-    const hand = this.hands[quote.hand] || this.hands.script;
-    return layoutQuote({ text: quote.text, author: quote.author, hand, side: this.sideOf(index), seed: hashString(quote.id + quote.text) });
+  // Pen strokes for a page entry (deterministic per page).
+  layoutFor(index, entry) {
+    return layoutPage({ entry, script: this.script, side: this.sideOf(index), seed: hashString(index + ':' + entry.quote) });
   }
 
   get(index) {
@@ -221,10 +258,10 @@ export class PageStore {
     g.globalAlpha = 1; g.filter = 'none';
     g.drawImage(paperBase(page.side), 0, 0);
     drawPrinted(g, page);
-    if (info.quote && !blank) {
+    if (info.entry && !blank) {
       const sg = this.scratch.getContext('2d');
       sg.clearRect(0, 0, W, H);
-      drawAllStrokes(sg, this.layoutFor(page.index, info.quote).strokes);
+      this.layoutFor(page.index, info.entry).paint(sg);
       this.compositeInk(page, this.scratch, null);
     }
     page.texture.needsUpdate = true;
@@ -234,13 +271,13 @@ export class PageStore {
   refreshAll() { for (const p of this.cache.values()) if (!p.writing) this.render(p); }
 
   // Begin a live-writing session on a page: clean page + empty ink layer.
-  beginWriting(index, quote) {
+  beginWriting(index, entry) {
     const page = this.get(index);
     page.writing = true;
     if (!page.ink) { page.ink = document.createElement('canvas'); page.ink.width = W; page.ink.height = H; }
     page.ink.getContext('2d').clearRect(0, 0, W, H);
     this.render(page, { blank: true }); // paper + header (quote is already stored), no ink
-    page.layout = this.layoutFor(index, quote);
+    page.layout = this.layoutFor(index, entry);
     return page;
   }
 
