@@ -3,29 +3,35 @@ import { createStage } from './scene.js';
 import { Book } from './book.js';
 import { buildPen, buildCap, penQuaternion } from './pen.js';
 import { PageStore } from './paper.js';
-import { loadHands } from './handwriting.js';
+import { loadScriptHand, DEVANAGARI, stripUnsupported } from './handwriting.js';
+import { loadTypedFonts } from './typed.js';
 import { Writer } from './writer.js';
 import { Sound } from './audio.js';
-import { Voice, voiceSupported, tidySpeech, splitSpokenAuthor } from './voice.js';
-import { loadQuotes, saveQuotes, newQuote, exportQuotes, importQuotes } from './store.js';
-import { pageToWorld } from './config.js';
+import { Voice, voiceSupported, tidySpeech, splitSpoken } from './voice.js';
+import * as api from './backend.js';
+import { pageToWorld, CAPACITY, stack, stackHeightsFor } from './config.js';
 
 const $ = (s) => document.querySelector(s);
 const ui = {
-  loader: $('#loader'), prev: $('#prevBtn'), next: $('#nextBtn'), label: $('#pageLabel'), count: $('#countLabel'),
+  loader: $('#loader'), loaderSub: $('#loader .loader-sub'),
+  prev: $('#prevBtn'), next: $('#nextBtn'), label: $('#pageLabel'), count: $('#countLabel'),
+  gotoForm: $('#gotoForm'), gotoInput: $('#gotoInput'),
   view: $('#viewBtn'), sound: $('#soundBtn'), snap: $('#snapBtn'), menuBtn: $('#menuBtn'), menu: $('#menu'),
-  composer: $('#composer'), quote: $('#quoteInput'), author: $('#authorInput'), mic: $('#micBtn'),
-  write: $('#writeBtn'), hands: [...document.querySelectorAll('[data-hand]')], status: $('#statusText'),
-  speeds: [...document.querySelectorAll('[data-speed]')], skip: $('#skipBtn'), toast: $('#toast'),
-  importFile: $('#importFile'), listenHint: $('#listenHint'), progress: $('#progressBar'),
+  dock: $('#dock'), composer: $('#composer'), quote: $('#quoteInput'), goal: $('#goalInput'), author: $('#authorInput'),
+  mic: $('#micBtn'), lang: $('#langBtn'), write: $('#writeBtn'), counter: $('#counter'),
+  hands: [...document.querySelectorAll('[data-hand]')], hindiChip: $('#hindiChip'),
+  status: $('#statusText'), speeds: [...document.querySelectorAll('[data-speed]')], skip: $('#skipBtn'), progress: $('#progressBar'),
+  doneTitle: $('#doneTitle'), doneSub: $('#doneSub'), myPageBtn: $('#myPageBtn'), shareBtn: $('#shareBtn'), copyBtn: $('#copyBtn'),
+  fullBtn: $('#fullBtn'), toast: $('#toast'), toastText: $('#toastText'), toastAction: $('#toastAction'),
+  about: $('#about'),
 };
 
 // ---------- scene ----------
 
 const stage = createStage($('#stage'));
 const { renderer, scene, camera, controls } = stage;
-const book = new Book();
-scene.add(book.group);
+const book3d = new Book();
+scene.add(book3d.group);
 
 const UP = new THREE.Vector3(0, 1, 0);
 const pen = buildPen();
@@ -33,7 +39,6 @@ scene.add(pen);
 const REST = { pos: new THREE.Vector3(1.2, 0.021, 0.3), quat: penQuaternion(new THREE.Vector3(0.3, 0, 1), UP) };
 pen.position.copy(REST.pos);
 pen.quaternion.copy(REST.quat);
-
 const cap = buildCap();
 cap.position.set(1.4, 0.024, -0.12);
 cap.quaternion.copy(penQuaternion(new THREE.Vector3(-0.35, 0, -1), UP));
@@ -41,36 +46,52 @@ scene.add(cap);
 
 const sound = new Sound();
 const writer = new Writer();
-
-let hands, pages;
-let quotes = loadQuotes();
+let pages;           // PageStore
+let book;            // pages.book: { pages: Map, lastPage, myPage }
 let spread = 0;
-let busy = false;
+let busy = false;    // the pen is (about to be) writing
+let session = null;  // { page, side, index, own }
+const remoteQueue = [];
 
 // ---------- helpers ----------
 
 let toastTimer;
-function toast(msg, ms = 3200) {
-  ui.toast.textContent = msg;
+function toast(msg, { ms = 3600, action = null } = {}) {
+  ui.toastText.textContent = msg;
+  ui.toastAction.hidden = !action;
+  ui.toastAction.onclick = action ? () => { ui.toast.classList.remove('show'); action.fn(); } : null;
+  if (action) ui.toastAction.textContent = action.label;
+  const r = ui.dock.getBoundingClientRect();
+  ui.toast.style.bottom = `${Math.round(window.innerHeight - r.top + 12)}px`;
   ui.toast.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ui.toast.classList.remove('show'), ms);
+  toastTimer = setTimeout(() => ui.toast.classList.remove('show'), action ? Math.max(ms, 7000) : ms);
 }
 
 const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-const maxSpread = () => Math.floor((quotes.length + 1) / 2);
+const maxSpread = () => Math.floor(Math.min(book.lastPage + 1, CAPACITY + 1) / 2);
+const pagesLeft = () => Math.max(0, CAPACITY - book.lastPage);
+const pageUrl = (n) => `${location.origin}${location.pathname}#p${n}`;
 
-// ---------- spreads & page turning ----------
+// ---------- spreads, page turning, stack thickness ----------
 
+const stackTarget = { L: stack.L, R: stack.R };
 function showSpread(k) {
   const l = pages.get(2 * k), r = pages.get(2 * k + 1);
   for (const p of pages.cache.values()) p.pinned = false;
   l.pinned = r.pinned = true;
-  book.setSpread(l.texture, r.texture);
+  book3d.setSpread(l.texture, r.texture);
+  Object.assign(stackTarget, stackHeightsFor(k));
   updateNav();
 }
 
-const turn = { active: false, dir: 1, t: 0, dur: 0.9, target: 0, waiters: [] };
+function updateStacks(dt) {
+  const a = 1 - Math.exp(-dt * 6);
+  const L = stack.L + (stackTarget.L - stack.L) * a, R = stack.R + (stackTarget.R - stack.R) * a;
+  if (Math.abs(L - stack.L) > 1e-5 || Math.abs(R - stack.R) > 1e-5) book3d.setStackHeights(L, R);
+}
+
+const turn = { active: false, dir: 1, to: 0, t: 0, dur: 0.9, target: 0, waiters: [] };
 
 function flipTo(target) {
   target = Math.max(0, Math.min(maxSpread(), target));
@@ -79,59 +100,70 @@ function flipTo(target) {
   return new Promise((res) => turn.waiters.push(res));
 }
 
-function startTurn(dir) {
+// One animated turn from the current spread to `to` (may skip many spreads).
+function startTurn(dir, to) {
   const k = spread;
-  const fm = book.turnFrontMat, bm = book.turnBackMat;
+  const fm = book3d.turnFrontMat, bm = book3d.turnBackMat;
   if (dir > 0) {
     fm.map = pages.get(2 * k + 1).texture;
-    bm.map = pages.get(2 * k + 2).texture;
-    book.rightMat.map = pages.get(2 * k + 3).texture;
+    bm.map = pages.get(2 * to).texture;
+    book3d.rightMat.map = pages.get(2 * to + 1).texture;
   } else {
-    fm.map = pages.get(2 * k - 1).texture;
+    fm.map = pages.get(2 * to + 1).texture;
     bm.map = pages.get(2 * k).texture;
-    book.leftMat.map = pages.get(2 * k - 2).texture;
+    book3d.leftMat.map = pages.get(2 * to).texture;
   }
-  fm.needsUpdate = bm.needsUpdate = book.rightMat.needsUpdate = book.leftMat.needsUpdate = true;
-  Object.assign(turn, { active: true, dir, t: 0, dur: Math.abs(turn.target - spread) > 1 ? 0.55 : 0.95 });
-  book.turning.update(dir > 0 ? 0 : Math.PI);
-  book.turning.setVisible(true);
+  fm.needsUpdate = bm.needsUpdate = book3d.rightMat.needsUpdate = book3d.leftMat.needsUpdate = true;
+  Object.assign(turn, { active: true, dir, to, t: 0, dur: Math.abs(to - k) > 1 ? 0.8 : 0.95 });
+  book3d.turning.update(dir > 0 ? 0 : Math.PI);
+  book3d.turning.setVisible(true);
   sound.flip();
 }
 
 function updateTurn(dt) {
   if (!turn.active) {
-    if (turn.target !== spread) startTurn(Math.sign(turn.target - spread));
-    else if (turn.waiters.length) { turn.waiters.splice(0).forEach((r) => r()); }
+    if (turn.target !== spread) {
+      const dist = turn.target - spread;
+      startTurn(Math.sign(dist), Math.abs(dist) > 2 ? turn.target : spread + Math.sign(dist));
+    } else if (turn.waiters.length) turn.waiters.splice(0).forEach((r) => r());
     return;
   }
   turn.t += dt / turn.dur;
   const e = ease(Math.min(1, turn.t));
-  book.turning.update(turn.dir > 0 ? e * Math.PI : (1 - e) * Math.PI);
+  book3d.turning.update(turn.dir > 0 ? e * Math.PI : (1 - e) * Math.PI);
   if (turn.t >= 1) {
     turn.active = false;
-    book.turning.setVisible(false);
-    spread += turn.dir;
+    book3d.turning.setVisible(false);
+    spread = turn.to;
     showSpread(spread);
   }
 }
 
 function updateNav() {
   const k = spread;
-  ui.label.textContent = k === 0 ? 'Title · page 1' : `Pages ${2 * k}–${2 * k + 1}`;
-  ui.count.textContent = quotes.length === 1 ? '1 quote' : `${quotes.length} quotes`;
+  ui.label.textContent = k === 0 ? 'Title · page 1' : (2 * k + 1 > CAPACITY ? `Page ${CAPACITY} · the end` : `Pages ${2 * k}–${2 * k + 1}`);
+  ui.count.textContent = `${book.lastPage} of ${CAPACITY} written`;
   ui.prev.disabled = busy || k <= 0;
   ui.next.disabled = busy || k >= maxSpread();
+}
+
+async function goToPage(n, { focus = true } = {}) {
+  if (!Number.isFinite(n)) return;
+  n = Math.max(0, Math.min(Math.min(book.lastPage + 1, CAPACITY), Math.round(n)));
+  await flipTo(Math.floor(n / 2));
+  if (focus && n > 0) goView(n % 2 === 0 ? 'L' : 'R');
 }
 
 // ---------- camera ----------
 
 const VIEWS = {
-  overview: { target: new THREE.Vector3(0, 0.02, 0.2), dir: new THREE.Vector3(0, 2.86, 2.3).normalize(), halfW: 1.08, halfH: 0.86 },
-  L: { target: new THREE.Vector3(-0.52, 0.05, 0.13), dir: new THREE.Vector3(-0.06, 1.6, 0.9).normalize(), halfW: 0.66, halfH: 0.8 },
-  R: { target: new THREE.Vector3(0.52, 0.05, 0.13), dir: new THREE.Vector3(0.06, 1.6, 0.9).normalize(), halfW: 0.66, halfH: 0.8 },
+  overview: { target: new THREE.Vector3(0, 0.02, 0.26), dir: new THREE.Vector3(0, 2.86, 2.3).normalize(), halfW: 1.08, halfH: 0.9 },
+  L: { target: new THREE.Vector3(-0.52, 0.05, 0.16), dir: new THREE.Vector3(-0.06, 1.6, 0.9).normalize(), halfW: 0.66, halfH: 0.82 },
+  R: { target: new THREE.Vector3(0.52, 0.05, 0.16), dir: new THREE.Vector3(0.06, 1.6, 0.9).normalize(), halfW: 0.66, halfH: 0.82 },
 };
 let currentView = 'overview';
 let camTween = null;
+let userMoved = false;
 
 function viewPose(name) {
   const v = VIEWS[name];
@@ -148,7 +180,7 @@ function goView(name, dur = 1.2) {
   controls.maxDistance = Math.max(6.5, to.pos.distanceTo(to.target) * 1.3);
   camTween = { from: { pos: camera.position.clone(), target: controls.target.clone() }, to, t: 0, dur };
 }
-controls.addEventListener('start', () => { camTween = null; });
+controls.addEventListener('start', () => { camTween = null; userMoved = true; });
 
 function updateCamera(dt) {
   if (!camTween) return;
@@ -159,11 +191,17 @@ function updateCamera(dt) {
   if (camTween.t >= 1) camTween = null;
 }
 
+window.addEventListener('resize', () => {
+  if (userMoved || camTween) return;
+  const p = viewPose(currentView);
+  camera.position.copy(p.pos); controls.target.copy(p.target);
+});
+
 // ---------- pen ----------
 
 const penAnim = { mode: 'rest', t: 0, from: null, side: 'R', lean: new THREE.Vector3(), lastTip: new THREE.Vector3() };
 const WRITE_DIR = new THREE.Vector3(0.36, 0.82, 0.46).normalize();
-const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), tmpDir = new THREE.Vector3();
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), tmpDir = new THREE.Vector3(), leanTarget = new THREE.Vector3();
 
 function tipWorld(side, tip, lift, out) {
   pageToWorld(side, tip.x, tip.y, out);
@@ -182,21 +220,20 @@ function updatePen(dt) {
   if (a.mode === 'approach' || a.mode === 'leave') {
     a.t += dt / a.dur;
     const e = ease(Math.min(1, a.t));
-    const toPos = a.mode === 'leave' ? REST.pos : tipWorld(a.side, writer.tip, 1, tmpV.clone());
+    const toPos = a.mode === 'leave' ? REST.pos : tipWorld(a.side, writer.tip, 1, tmpV);
     const toQuat = a.mode === 'leave' ? REST.quat : penQuaternion(WRITE_DIR, UP, tmpQ);
     pen.position.lerpVectors(a.from.pos, toPos, e);
     pen.position.y += Math.sin(Math.PI * e) * 0.28;
     pen.quaternion.slerpQuaternions(a.from.quat, toQuat, e);
     if (a.t >= 1) {
-      if (a.mode === 'leave') { a.mode = 'rest'; }
+      if (a.mode === 'leave') a.mode = 'rest';
       else { a.mode = 'descend'; a.t = 0; }
     }
     return;
   }
   if (a.mode === 'descend') {
     a.t += dt / 0.16;
-    const lift = 1 - ease(Math.min(1, a.t));
-    tipWorld(a.side, writer.tip, lift, pen.position);
+    tipWorld(a.side, writer.tip, 1 - ease(Math.min(1, a.t)), pen.position);
     pen.quaternion.copy(penQuaternion(WRITE_DIR, UP, tmpQ));
     a.lastTip.copy(pen.position);
     if (a.t >= 1) { a.mode = 'writing'; sound.tap(); }
@@ -204,69 +241,62 @@ function updatePen(dt) {
   }
   if (a.mode === 'writing') {
     tipWorld(a.side, writer.tip, writer.lift, pen.position);
-    // lean the barrel a touch against the direction of travel
     const vel = tmpV.copy(pen.position).sub(a.lastTip).divideScalar(Math.max(dt, 1e-3));
     a.lastTip.copy(pen.position);
-    const target = new THREE.Vector3(-vel.x, 0, -vel.z).multiplyScalar(0.045);
-    if (target.length() > 0.14) target.setLength(0.14);
-    a.lean.lerp(target, 1 - Math.exp(-dt * 7));
+    leanTarget.set(-vel.x, 0, -vel.z).multiplyScalar(0.045);
+    if (leanTarget.length() > 0.14) leanTarget.setLength(0.14);
+    a.lean.lerp(leanTarget, 1 - Math.exp(-dt * 7));
     tmpDir.copy(WRITE_DIR).add(a.lean).normalize();
     pen.quaternion.copy(penQuaternion(tmpDir, UP, tmpQ));
   }
 }
 
-// ---------- writing ----------
+// ---------- the pen writes a page (yours, or someone else's live) ----------
 
-let session = null; // { page, side, index }
-
-async function writeQuote(text, author, hand) {
-  if (busy) return;
-  text = text.trim();
-  if (!text) { ui.composer.classList.add('shake'); setTimeout(() => ui.composer.classList.remove('shake'), 400); toast('Type or say a quote first.'); return; }
+async function playPage(index, { own }) {
   busy = true;
-  sound.unlock();
-  setWritingUI(true);
-
-  const q = newQuote({ text, author, hand });
-  quotes.push(q);
-  if (!saveQuotes(quotes)) toast('Could not save to this browser — the page will still be written.');
-  pages.setQuotes(quotes);
-  const index = quotes.length;
-  const side = index % 2 === 0 ? 'L' : 'R';
-  updateNav();
-
+  setDock('writing', { own, index });
+  // blank the page first so it turns into view empty, then the pen fills it
+  const entry = book.pages.get(index);
+  const page = pages.beginWriting(index, entry);
+  pages.refresh(index + 1);
   await flipTo(Math.floor(index / 2));
-  const page = pages.beginWriting(index, q);
-  pages.refresh(index + 1); // the next blank page now shows the "waiting" hint
   showSpread(spread);
-  session = { page, side, index };
-
-  const { missing, truncated } = page.layout;
-  if (truncated) toast('That one is long — it was trimmed to fit the page.');
-  else if (missing.size) toast(`Skipped characters the pen can’t write: ${[...missing].slice(0, 8).join(' ')}`);
-
+  const side = index % 2 === 0 ? 'L' : 'R';
+  session = { page, side, index, own };
   writer.start(page.layout.strokes, page.ink.getContext('2d'));
   penAnim.side = side;
   penTo('approach', 1.0);
-  if (currentView !== side) goView(side, 1.3);
+  if (own && currentView !== side) goView(side, 1.3);
 }
 
 function finishSession() {
   if (!session) return;
+  const { own, index } = session;
   pages.endWriting(session.page);
   session = null;
   sound.pen(false, 0);
   penTo('leave', 1.1);
   busy = false;
-  setWritingUI(false);
   updateNav();
-  ui.quote.value = '';
-  ui.author.value = '';
-  autosize();
+  if (own) {
+    ui.quote.value = ui.goal.value = ui.author.value = '';
+    autosize();
+    setDock('done');
+    toast(`Page ${index} is yours. Share it so others write theirs.`);
+  } else {
+    setDock(baseDockState());
+  }
+  // pages that arrived while the pen was busy
+  if (remoteQueue.length) {
+    const queued = remoteQueue.splice(0);
+    if (queued.length === 1 && !own) playPage(queued[0], { own: false });
+    else toast(`${queued.length} new page${queued.length > 1 ? 's were' : ' was'} written meanwhile.`, { action: { label: 'See latest', fn: () => goToPage(book.lastPage) } });
+  }
 }
 
 function updateWriting(dt) {
-  if (!session || (penAnim.mode !== 'writing')) return;
+  if (!session || penAnim.mode !== 'writing') return;
   const dirty = writer.update(dt);
   if (dirty) pages.compositeInk(session.page, session.page.ink, dirty);
   sound.pen(writer.down, writer.speed);
@@ -276,19 +306,51 @@ function updateWriting(dt) {
 
 function skipWriting() {
   if (!session) return;
-  if (penAnim.mode !== 'writing') { penAnim.mode = 'writing'; }
+  penAnim.mode = 'writing';
   writer.finish();
   pages.compositeInk(session.page, session.page.ink, null);
   finishSession();
 }
 
-// ---------- UI ----------
+// ---------- live pages from other people ----------
 
-function setWritingUI(on) {
-  ui.composer.classList.toggle('is-writing', on);
-  ui.status.textContent = on ? 'The pen is writing…' : '';
-  ui.progress.style.transform = 'scaleX(0)';
-  ui.write.disabled = on;
+function onRemotePage(row) {
+  if (!row || !row.page_no || book.pages.has(row.page_no) || row.hidden) return;
+  book.pages.set(row.page_no, row);
+  book.lastPage = Math.max(book.lastPage, row.page_no);
+  pages.refresh(row.page_no); pages.refresh(row.page_no + 1); pages.refresh(row.page_no - 1);
+  if (!busy) showSpread(spread);
+  updateNav();
+  if (dockState === 'compose' && book.lastPage >= CAPACITY) setDock('full');
+  else if (dockState === 'done') setDock('done');
+  if (busy) { remoteQueue.push(row.page_no); return; }
+  const near = Math.abs(Math.floor(row.page_no / 2) - spread) <= 1;
+  const composing = ui.composer.contains(document.activeElement) || ui.quote.value.trim();
+  if (near && !composing) playPage(row.page_no, { own: false });
+  else toast(`Someone just wrote page ${row.page_no}.`, { action: { label: 'Watch', fn: () => !busy && playPage(row.page_no, { own: false }) } });
+}
+
+// ---------- the dock (composer / writing status / your page / full) ----------
+
+let dockState = 'compose';
+function baseDockState() {
+  if (book.myPage) return 'done';
+  if (book.lastPage >= CAPACITY) return 'full';
+  return 'compose';
+}
+function setDock(state, info = {}) {
+  dockState = state;
+  ui.dock.dataset.state = state;
+  if (state === 'writing') {
+    ui.status.textContent = info.own ? 'The pen is writing your page…' : `Someone is writing page ${info.index}…`;
+    ui.progress.style.transform = 'scaleX(0)';
+  } else if (state === 'sending') {
+    ui.status.textContent = 'Finding your page…';
+  } else if (state === 'done') {
+    ui.doneTitle.textContent = `You wrote page ${book.myPage}`;
+    ui.doneSub.textContent = pagesLeft() ? `${pagesLeft()} pages left. Share it so others write theirs.` : 'The book is full — every page is written.';
+  }
+  updateNav();
 }
 
 let hand = localStorage.getItem('quote-book:hand') || 'script';
@@ -299,9 +361,18 @@ function setHand(h) {
 }
 ui.hands.forEach((b) => b.addEventListener('click', () => setHand(b.dataset.hand)));
 
+function isHindi() { return DEVANAGARI.test(ui.quote.value + ui.goal.value + ui.author.value); }
+function refreshComposer() {
+  const hi = isHindi();
+  ui.composer.classList.toggle('is-hindi', hi);
+  const len = [...ui.quote.value.trim()].length;
+  ui.counter.textContent = len > 200 ? `${len}/280` : '';
+  ui.counter.classList.toggle('over', len > 280);
+}
 function autosize() {
   ui.quote.style.height = 'auto';
-  ui.quote.style.height = Math.min(ui.quote.scrollHeight, 168) + 'px';
+  ui.quote.style.height = Math.min(ui.quote.scrollHeight, 150) + 'px';
+  refreshComposer();
 }
 
 const X_LINK = /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/([A-Za-z0-9_]{1,15})\/status\/\d+\S*/i;
@@ -318,13 +389,55 @@ ui.quote.addEventListener('input', () => {
 ui.quote.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); ui.composer.requestSubmit(); }
 });
-ui.author.addEventListener('input', cancelAutoWrite);
-ui.composer.addEventListener('submit', (e) => {
+for (const el of [ui.goal, ui.author]) {
+  el.addEventListener('input', () => { cancelAutoWrite(); refreshComposer(); });
+}
+ui.composer.addEventListener('focusin', () => ui.composer.classList.add('expanded'));
+ui.composer.addEventListener('focusout', () => setTimeout(() => {
+  if (!ui.composer.contains(document.activeElement) && !ui.quote.value.trim() && !ui.goal.value.trim() && !ui.author.value.trim()) ui.composer.classList.remove('expanded');
+}, 150));
+
+// Mirror the server's cleanup so the page you see is exactly what everyone sees.
+const cleanBody = (t, max) => [...t.replace(/[ \t\r]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()].slice(0, max).join('');
+
+ui.composer.addEventListener('submit', async (e) => {
   e.preventDefault();
   cancelAutoWrite();
   if (voice.listening) voice.stop();
-  writeQuote(ui.quote.value, ui.author.value, hand);
+  if (busy) return;
+  const quote = cleanBody(stripUnsupported(ui.quote.value), 1000);
+  const goal = cleanBody(stripUnsupported(ui.goal.value).replace(/\n+/g, ' '), 120);
+  const author = cleanBody(stripUnsupported(ui.author.value).replace(/\s+/g, ' '), 40);
+  if ([...quote].length < 2) { shake(); toast('Write a quote first — a line you live by.'); return; }
+  if ([...quote].length > 280) { shake(); toast('Keep the quote under 280 characters.'); return; }
+  const h = DEVANAGARI.test(quote + goal + author) ? 'kalam' : hand;
+
+  sound.unlock();
+  busy = true;
+  setDock('sending');
+  try {
+    const n = await api.writePage({ quote, goal, author, hand: h });
+    const entry = { page_no: n, quote, goal: goal || null, author: author || null, hand: h, lang: h === 'kalam' ? 'hi' : 'en', created_at: new Date().toISOString() };
+    book.pages.set(n, entry);
+    book.lastPage = Math.max(book.lastPage, n);
+    book.myPage = n;
+    try { localStorage.setItem('quote-book:my-page', String(n)); } catch {}
+    history.replaceState(null, '', '#p' + n);
+    pages.refreshAll();
+    busy = false;
+    await playPage(n, { own: true });
+  } catch (err) {
+    busy = false;
+    toast(err.message || 'Something went wrong.', { ms: 5200 });
+    if (err.code === 'already_wrote') {
+      try { const s = await api.bookStatus(); if (s.my_page) { book.myPage = s.my_page; pages.refreshAll(); } } catch {}
+      setDock(book.myPage ? 'done' : 'compose');
+    } else if (err.code === 'book_full') setDock('full');
+    else setDock('compose');
+  }
 });
+
+function shake() { ui.dock.classList.add('shake'); setTimeout(() => ui.dock.classList.remove('shake'), 400); }
 
 ui.speeds.forEach((b) => b.addEventListener('click', () => {
   writer.speedMul = Number(b.dataset.speed);
@@ -332,9 +445,41 @@ ui.speeds.forEach((b) => b.addEventListener('click', () => {
 }));
 ui.skip.addEventListener('click', skipWriting);
 
+ui.myPageBtn.addEventListener('click', () => goToPage(book.myPage));
+ui.shareBtn.addEventListener('click', () => {
+  const n = book.myPage;
+  const text = `I wrote page ${n} of a ${CAPACITY}-page book written by strangers on the internet ✍️\n\nWrite yours before it fills up:`;
+  window.open(`https://x.com/intent/post?text=${encodeURIComponent(text)}&url=${encodeURIComponent(pageUrl(n))}`, '_blank', 'noopener');
+});
+ui.copyBtn.addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText(pageUrl(book.myPage)); toast('Link copied.'); }
+  catch { toast(pageUrl(book.myPage), { ms: 8000 }); }
+});
+ui.fullBtn.addEventListener('click', () => goToPage(1));
+
+// ---------- top bar ----------
+
 ui.prev.addEventListener('click', () => { if (!busy) { sound.unlock(); flipTo(spread - 1); } });
 ui.next.addEventListener('click', () => { if (!busy) { sound.unlock(); flipTo(spread + 1); } });
 ui.view.addEventListener('click', () => goView('overview'));
+
+function openGoto() {
+  if (busy) return;
+  ui.gotoForm.hidden = false;
+  ui.label.hidden = true;
+  ui.gotoInput.value = '';
+  ui.gotoInput.placeholder = `1–${Math.min(book.lastPage + 1, CAPACITY)}`;
+  ui.gotoInput.focus();
+}
+function closeGoto() { ui.gotoForm.hidden = true; ui.label.hidden = false; }
+ui.label.addEventListener('click', openGoto);
+ui.gotoForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const n = parseInt(ui.gotoInput.value, 10);
+  closeGoto();
+  if (n >= 0) { sound.unlock(); goToPage(n); }
+});
+ui.gotoInput.addEventListener('blur', () => setTimeout(closeGoto, 120));
 
 function renderSoundBtn() { ui.sound.setAttribute('aria-pressed', String(sound.enabled)); ui.sound.title = sound.enabled ? 'Sound on' : 'Sound off'; }
 ui.sound.addEventListener('click', () => { sound.unlock(); sound.setEnabled(!sound.enabled); renderSoundBtn(); });
@@ -346,7 +491,7 @@ ui.snap.addEventListener('click', () => {
     if (!blob) return toast('Could not capture the picture.');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `quote-book-${spread * 2 || 1}.png`;
+    a.download = `quote-book-page-${Math.max(1, spread * 2)}.png`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     toast('Saved a picture of the book.');
@@ -359,44 +504,33 @@ ui.menu.addEventListener('click', async (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   if (!act) return;
   ui.menu.hidden = true;
-  if (busy) return toast('Wait for the pen to finish.');
-  if (act === 'export') {
-    if (!quotes.length) return toast('No quotes to export yet.');
-    exportQuotes(quotes);
-  } else if (act === 'import') {
-    ui.importFile.click();
-  } else if (act === 'tear') {
-    if (!quotes.length) return toast('Nothing to tear out.');
-    if (!confirm('Tear out the last written page?')) return;
-    quotes.pop(); saveQuotes(quotes); pages.setQuotes(quotes); pages.refreshAll();
-    await flipTo(Math.min(spread, maxSpread()));
-    showSpread(spread);
-    toast('Page torn out.');
-  } else if (act === 'clear') {
-    if (!quotes.length) return toast('The book is already empty.');
-    if (!confirm('Start a new book? This removes every quote saved in this browser. Export first if you want to keep them.')) return;
-    quotes = []; saveQuotes(quotes); pages.setQuotes(quotes); pages.refreshAll();
-    await flipTo(0);
-    showSpread(spread);
-    toast('A fresh book.');
-  }
+  if (act === 'goto') openGoto();
+  else if (act === 'latest') goToPage(book.lastPage || 0);
+  else if (act === 'next') goToPage(Math.min(book.lastPage + 1, CAPACITY));
+  else if (act === 'about') ui.about.showModal();
+  else if (act === 'report') reportFlow();
 });
-ui.importFile.addEventListener('change', async () => {
-  const file = ui.importFile.files[0];
-  ui.importFile.value = '';
-  if (!file) return;
-  try {
-    const added = await importQuotes(file);
-    quotes = quotes.concat(added); saveQuotes(quotes); pages.setQuotes(quotes); pages.refreshAll();
-    showSpread(spread);
-    toast(`Imported ${added.length} quote${added.length === 1 ? '' : 's'}.`);
-    flipTo(maxSpread());
-  } catch (err) {
-    toast(`Import failed: ${err.message}`);
+ui.about.addEventListener('click', (e) => { if (e.target === ui.about || e.target.closest('[data-close]')) ui.about.close(); });
+
+async function reportFlow() {
+  let n = currentView === 'L' ? 2 * spread : currentView === 'R' ? 2 * spread + 1 : NaN;
+  if (!book.pages.has(n)) {
+    const ans = prompt('Which page number do you want to report?', String(book.pages.has(2 * spread + 1) ? 2 * spread + 1 : 2 * spread || ''));
+    if (ans === null) return;
+    n = parseInt(ans, 10);
   }
-});
+  if (!book.pages.has(n)) return toast('There is no written page with that number.');
+  if (!confirm(`Report page ${n}? Pages reported by several people are hidden until they are reviewed.`)) return;
+  try { await api.reportPage(n); toast('Thanks — the page has been reported.'); }
+  catch (err) { toast(err.message); }
+}
 
 // ---------- voice ----------
+
+let voiceLang = localStorage.getItem('quote-book:voice-lang') || 'en';
+function renderLang() { ui.lang.textContent = voiceLang === 'hi' ? 'हिं' : 'EN'; ui.lang.title = voiceLang === 'hi' ? 'Speaking Hindi — tap for English' : 'Speaking English — tap for Hindi'; }
+ui.lang.addEventListener('click', () => { voiceLang = voiceLang === 'hi' ? 'en' : 'hi'; localStorage.setItem('quote-book:voice-lang', voiceLang); renderLang(); });
+renderLang();
 
 let autoTimer = null;
 function cancelAutoWrite() {
@@ -408,31 +542,31 @@ function cancelAutoWrite() {
 const voice = new Voice({
   onText(text, final) {
     if (!final) { ui.quote.value = text; autosize(); return; }
-    const tidy = tidySpeech(text);
-    const { text: body, author } = splitSpokenAuthor(tidy);
+    const { text: body, author, goal } = splitSpoken(tidySpeech(text, voiceLang));
     ui.quote.value = body;
     if (author && !ui.author.value.trim()) ui.author.value = author;
+    if (goal && !ui.goal.value.trim()) ui.goal.value = goal;
     autosize();
     if (body.trim().length > 1 && !busy) {
       ui.write.classList.add('arming');
-      autoTimer = setTimeout(() => { autoTimer = null; ui.write.classList.remove('arming'); ui.composer.requestSubmit(); }, 1600);
+      autoTimer = setTimeout(() => { autoTimer = null; ui.write.classList.remove('arming'); ui.composer.requestSubmit(); }, 1800);
     }
   },
   onState(on) {
     ui.mic.setAttribute('aria-pressed', String(on));
     ui.composer.classList.toggle('is-listening', on);
+    if (on) ui.composer.classList.add('expanded');
   },
   onError(err) {
     const msg = {
       'not-allowed': 'Microphone is blocked. Allow it from the address bar, then try again.',
       'service-not-allowed': 'Microphone is blocked. Allow it from the address bar, then try again.',
-      'network': 'Voice typing needs an internet connection.',
+      network: 'Voice typing needs an internet connection.',
       'audio-capture': 'No microphone found.',
     }[err] || `Voice input stopped (${err}).`;
-    toast(msg, 4500);
+    toast(msg, { ms: 4500 });
   },
 });
-
 if (!voiceSupported) {
   ui.mic.disabled = true;
   ui.mic.title = 'Voice input is not supported in this browser — try Chrome or Edge.';
@@ -441,7 +575,7 @@ ui.mic.addEventListener('click', () => {
   sound.unlock();
   cancelAutoWrite();
   if (voice.listening) voice.stop();
-  else voice.start(ui.quote.value.trim());
+  else voice.start(ui.quote.value.trim(), voiceLang);
 });
 
 // ---------- pointer: click pages to turn or focus ----------
@@ -453,7 +587,7 @@ function hitPage(e) {
   const r = renderer.domElement.getBoundingClientRect();
   ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(ndc, camera);
-  return ray.intersectObjects([book.left, book.right], false)[0] || null;
+  return ray.intersectObjects([book3d.left, book3d.right], false)[0] || null;
 }
 renderer.domElement.addEventListener('pointerdown', (e) => { downAt = { x: e.clientX, y: e.clientY, t: performance.now() }; });
 renderer.domElement.addEventListener('pointerup', (e) => {
@@ -465,7 +599,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   sound.unlock();
   const hit = hitPage(e);
   if (!hit) { if (currentView !== 'overview') goView('overview'); return; }
-  const isRight = hit.object === book.right;
+  const isRight = hit.object === book3d.right;
   const u = hit.uv.x;
   if (isRight && u > 0.8) return void flipTo(spread + 1);
   if (!isRight && u < 0.2) return void flipTo(spread - 1);
@@ -480,7 +614,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
     const hit = hitPage(e);
     let cur = '';
     if (hit) {
-      const u = hit.uv.x, isRight = hit.object === book.right;
+      const u = hit.uv.x, isRight = hit.object === book3d.right;
       if ((isRight && u > 0.8 && spread < maxSpread()) || (!isRight && u < 0.2 && spread > 0)) cur = 'pointer';
       else cur = 'zoom-in';
     }
@@ -495,17 +629,15 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') flipTo(spread + 1);
   else if (e.key === 'ArrowLeft') flipTo(spread - 1);
   else if (e.key === 'o' || e.key === 'O') goView('overview');
+  else if (e.key === 'g' || e.key === 'G') { e.preventDefault(); openGoto(); }
   else if (e.key === '/') { e.preventDefault(); ui.quote.focus(); }
 });
 
-// Re-fit the framing on resize unless the reader has moved the camera themselves.
-let userMoved = false;
-controls.addEventListener('start', () => { userMoved = true; });
-window.addEventListener('resize', () => {
-  if (userMoved || camTween) return;
-  const p = viewPose(currentView);
-  camera.position.copy(p.pos); controls.target.copy(p.target);
-});
+function hashPage() {
+  const m = location.hash.match(/^#p(\d{1,3})$/);
+  return m ? parseInt(m[1], 10) : null;
+}
+window.addEventListener('hashchange', () => { const n = hashPage(); if (n != null && !busy) goToPage(n); });
 
 // ---------- loop ----------
 
@@ -515,6 +647,7 @@ function tick(time) {
   timer.update(time);
   const dt = Math.min(timer.getDelta(), 0.1);
   updateTurn(dt);
+  updateStacks(dt);
   updateCamera(dt);
   updatePen(dt);
   updateWriting(dt);
@@ -524,25 +657,54 @@ function tick(time) {
 
 // ---------- boot ----------
 
+async function loadBook() {
+  const [status, rows] = await Promise.all([api.bookStatus(), api.fetchPages(0)]);
+  book.lastPage = status.last_page || 0;
+  book.myPage = status.my_page ?? null;
+  for (const r of rows) book.pages.set(r.page_no, r);
+}
+
 async function boot() {
-  hands = await loadHands();
-  pages = new PageStore(renderer, hands);
-  pages.setQuotes(quotes);
-  setHand(hands[hand] ? hand : 'script');
-  spread = quotes.length ? Math.floor(quotes.length / 2) : 0; // open on the latest quote
+  const [script] = await Promise.all([loadScriptHand(), loadTypedFonts()]);
+  pages = new PageStore(renderer, script);
+  book = pages.book;
+  setHand(['script', 'caveat', 'cedarville', 'oswald'].includes(hand) ? hand : 'script');
+
+  let online = true;
+  try { await loadBook(); }
+  catch (err) {
+    online = false;
+    console.warn('Could not load the book', err);
+  }
+
+  const fromHash = hashPage();
+  const start = fromHash != null ? Math.min(fromHash, book.lastPage + 1) : book.lastPage;
+  spread = Math.floor(Math.max(0, start) / 2);
   turn.target = spread;
+  const h0 = stackHeightsFor(spread);
+  book3d.setStackHeights(h0.L, h0.R);
   showSpread(spread);
-  // start high above and settle into the overview
-  const start = viewPose('overview');
-  camera.position.copy(start.target).add(new THREE.Vector3(0.6, 5.2, 3.4));
-  controls.target.copy(start.target);
-  goView('overview', 2.4);
+  setDock(baseDockState());
+
+  const startPose = viewPose('overview');
+  camera.position.copy(startPose.target).add(new THREE.Vector3(0.6, 5.2, 3.4));
+  controls.target.copy(startPose.target);
+  goView(fromHash ? (fromHash % 2 === 0 ? 'L' : 'R') : 'overview', 2.4);
   renderer.setAnimationLoop(tick);
   requestAnimationFrame(() => ui.loader.classList.add('done'));
-  window.__quoteBook = { writeQuote, skipWriting, flipTo, goView, get spread() { return spread; }, get quotes() { return quotes; }, writer, pen, camera, controls };
+
+  if (!online) {
+    toast('Couldn’t reach the book. Retrying…', { ms: 6000 });
+    const retry = setInterval(async () => {
+      try { await loadBook(); clearInterval(retry); pages.refreshAll(); showSpread(spread); setDock(baseDockState()); toast('Connected.'); }
+      catch {}
+    }, 8000);
+  }
+  api.subscribePages(onRemotePage, () => book.lastPage);
+  window.__quoteBook = { goToPage, flipTo, goView, onRemotePage, get spread() { return spread; }, get book() { return book; }, writer, skipWriting };
 }
 
 boot().catch((err) => {
   console.error(err);
-  ui.loader.querySelector('.loader-sub').textContent = 'Could not open the book: ' + err.message;
+  ui.loaderSub.textContent = 'Could not open the book: ' + err.message;
 });

@@ -3,10 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Quote Book — written by hand</title>
-  <meta name="description" content="An interactive 3D quote book. Type or speak a quote and a fountain pen writes it onto the page.">
+  <title>Quote Book — 500 pages, written by strangers</title>
+  <meta name="description" content="A shared 3D book of 500 pages. Write one page — a quote you live by and a goal — and watch a fountain pen write it by hand.">
+  <meta property="og:title" content="Quote Book — 500 pages, written by strangers">
+  <meta property="og:description" content="Write one page — a quote you live by and a goal — and watch a fountain pen write it by hand.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://quotegoalbook.vercel.app/">
+  <meta property="og:image" content="https://quotegoalbook.vercel.app/docs/preview.jpg">
+  <meta name="twitter:image" content="https://quotegoalbook.vercel.app/docs/preview.jpg">
+  <meta name="twitter:card" content="summary_large_image">
   <meta name="theme-color" content="#0b0806">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0806'/%3E%3Cpath d='M44 10 22 42l-2 10 9-6 22-32z' fill='%23d8ad55'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://psyjazvvgeipgawbpjhi.supabase.co">
   <link rel="stylesheet" href="style.css">
   <script type="importmap">
     {
@@ -30,8 +38,9 @@
       <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
     </button>
     <div class="title-block">
-      <div class="eyebrow">Quote Book &middot; <span id="countLabel">0 quotes</span></div>
-      <div id="pageLabel" class="label">Title</div>
+      <div class="eyebrow"><span id="countLabel">0 of 500 written</span></div>
+      <button id="pageLabel" class="label" title="Go to a page (G)">Title</button>
+      <form id="gotoForm" hidden><input id="gotoInput" inputmode="numeric" pattern="[0-9]*" maxlength="3" aria-label="Go to page"></form>
     </div>
     <button id="nextBtn" class="icon" aria-label="Next pages" title="Next pages (&rarr;)">
       <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
@@ -53,35 +62,51 @@
       <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
     </button>
     <div id="menu" class="menu glass" hidden>
-      <button data-act="export">Export quotes (.json)</button>
-      <button data-act="import">Import quotes&hellip;</button>
-      <button data-act="tear">Tear out the last page</button>
-      <button data-act="clear" class="danger">Start a new book</button>
+      <button data-act="goto">Go to page&hellip;</button>
+      <button data-act="latest">Latest page</button>
+      <button data-act="next">Next empty page</button>
+      <button data-act="report">Report a page&hellip;</button>
+      <button data-act="about">About this book</button>
     </div>
   </div>
 
-  <form id="composer" class="composer glass" autocomplete="off">
-    <div class="compose-rows">
+  <div id="dock" class="dock glass" data-state="compose">
+    <form id="composer" class="composer" autocomplete="off">
       <div class="row quote-row">
-        <textarea id="quoteInput" rows="1" maxlength="700" placeholder="Paste or type a quote from X&hellip;" aria-label="Quote"></textarea>
-        <button type="button" id="micBtn" class="mic" aria-label="Speak a quote" aria-pressed="false" title="Speak a quote">
-          <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
-        </button>
-      </div>
-      <div id="listenHint" class="listen-hint">Listening&hellip; end with &ldquo;quote by <em>name</em>&rdquo; to add the author.</div>
-      <div class="row meta-row">
-        <input id="authorInput" maxlength="60" placeholder="@handle or author" aria-label="Author or X handle">
-        <div class="hands" role="radiogroup" aria-label="Handwriting">
-          <button type="button" role="radio" data-hand="script" aria-checked="true">Script</button>
-          <button type="button" role="radio" data-hand="casual" aria-checked="false">Casual</button>
-          <button type="button" role="radio" data-hand="clean" aria-checked="false">Clean</button>
+        <textarea id="quoteInput" rows="1" maxlength="400" placeholder="Write a quote you live by&hellip;" aria-label="Quote"></textarea>
+        <div class="mic-group">
+          <button type="button" id="micBtn" class="mic" aria-label="Speak your page" aria-pressed="false" title="Speak your page">
+            <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+          </button>
+          <button type="button" id="langBtn" class="lang" aria-label="Voice language">EN</button>
         </div>
+      </div>
+      <div class="listen-hint">Listening&hellip; you can say &ldquo;quote by <em>name</em>&rdquo; and &ldquo;my goal is <em>&hellip;</em>&rdquo;.</div>
+      <div class="more">
+        <div class="row meta-row">
+          <input id="goalInput" maxlength="120" placeholder="Your goal (optional)" aria-label="Your goal">
+          <input id="authorInput" maxlength="40" placeholder="Name or @handle (optional)" aria-label="Your name or X handle">
+        </div>
+        <div class="row hand-row">
+          <div class="hands" role="radiogroup" aria-label="Handwriting">
+            <button type="button" role="radio" data-hand="script" aria-checked="true">Script</button>
+            <button type="button" role="radio" data-hand="caveat" aria-checked="false">Caveat</button>
+            <button type="button" role="radio" data-hand="cedarville" aria-checked="false">Cedarville</button>
+            <button type="button" role="radio" data-hand="oswald" aria-checked="false">Oswald</button>
+            <span id="hindiChip" class="hindi-chip">&#x939;&#x93F;&#x902;&#x926;&#x940; &middot; Kalam</span>
+          </div>
+          <span id="counter" class="counter"></span>
+        </div>
+      </div>
+      <div class="row submit-row">
+        <span class="fine">One page each &middot; it&rsquo;s permanent and public</span>
         <button type="submit" id="writeBtn" class="write">
           <svg viewBox="0 0 24 24"><path d="M15.5 4.5l4 4L9 19l-5 1 1-5z"/><path d="M13.5 6.5l4 4"/></svg>
-          <span>Write</span>
+          <span>Write my page</span>
         </button>
       </div>
-    </div>
+    </form>
+
     <div class="status-row">
       <span class="ink-dot"></span>
       <span id="statusText">The pen is writing&hellip;</span>
@@ -93,10 +118,43 @@
       <button type="button" id="skipBtn" class="ghost">Finish now</button>
       <div class="progress"><div id="progressBar"></div></div>
     </div>
-  </form>
 
-  <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <input type="file" id="importFile" accept="application/json,.json" hidden>
+    <div class="done-panel">
+      <div class="done-text">
+        <div id="doneTitle" class="done-title">You wrote page 1</div>
+        <div id="doneSub" class="done-sub">Share it so others write theirs.</div>
+      </div>
+      <div class="done-actions">
+        <button type="button" id="myPageBtn" class="ghost">My page</button>
+        <button type="button" id="copyBtn" class="ghost">Copy link</button>
+        <button type="button" id="shareBtn" class="write">
+          <svg viewBox="0 0 24 24" class="x-logo"><path d="M4 4l16 16M20 4L4 20" /></svg>
+          <span>Share on X</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="full-panel">
+      <div class="done-text">
+        <div class="done-title">The book is full</div>
+        <div class="done-sub">All 500 pages are written. Read it from the start.</div>
+      </div>
+      <button type="button" id="fullBtn" class="write"><span>Read from page 1</span></button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <span id="toastText"></span>
+    <button type="button" id="toastAction" hidden>Watch</button>
+  </div>
+
+  <dialog id="about" class="about glass">
+    <h2>A book of 500 pages</h2>
+    <p>Anyone with the link can write <strong>one page</strong>: a quote you live by, a goal, and your name if you like. A fountain pen writes it into the book by hand, and everyone who has the book open watches it happen.</p>
+    <p>Pages are permanent and public. Links and hateful words are blocked, and pages reported by several people are hidden until they&rsquo;re reviewed.</p>
+    <p class="small">To keep it one page each, we store a scrambled code for your browser and network &mdash; never your IP address itself. No accounts, no tracking.</p>
+    <button type="button" class="write" data-close>Close</button>
+  </dialog>
 
   <script type="module" src="src/main.js"></script>
 </body>

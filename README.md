@@ -1,56 +1,66 @@
 # Quote Book
 
-An interactive 3D quote book built with Three.js. Type or speak a quote you liked on X, and a fountain pen writes it onto the page by hand, stroke by stroke.
+**Live: https://quotegoalbook.vercel.app**
+
+A shared 3D book of **500 pages**, written by strangers on the internet. Anyone with the link writes **one page**: a quote they live by, a goal, and their name if they like. A fountain pen writes it into the book by hand, and everyone who has the book open watches it happen live.
 
 ![The open quote book on a walnut desk](docs/preview.jpg)
 
-![The pen writing a quote](docs/writing.jpg)
+![The pen writing a page](docs/writing.jpg)
 
 ## What it does
 
-- **A real pen, writing for real.** The quote is laid out in a single-stroke handwriting font, and the 3D fountain pen traces every letter in order. The nib lifts between words, the barrel leans as it moves, and the ink bleeds slightly into the paper, with thick and thin strokes depending on the nib angle.
-- **Type or speak.** Paste or type a quote, add the `@handle` or author, and press **Write** (or Enter). Tap the mic to dictate; when you stop talking, the pen starts writing. Say "comma", "full stop" or "new line" for punctuation, and end with "quote by *name*" to fill in the author.
-- **Built for quotes from X.** Paste a post link (`x.com/…/status/…`) and the handle is picked up automatically. Links and characters the pen can't write, such as emoji, are dropped.
-- **Three hands.** Script (flowing cursive), Casual and Clean. The hand is saved with each quote.
-- **A book you can flip through.** One quote per page, each with an entry number and date. Pages turn with a curling animation; use the arrows, the ← → keys, or click a page's outer edge. Click a page to zoom in; press `O` for the whole book.
-- **Keeps your quotes.** Everything is saved in your browser's localStorage. From the ⋯ menu you can export or import a `.json` file, tear out the last page, or start a new book.
-- **Share it.** The camera button saves a PNG of the current view.
-- **Sound.** A synthesized nib scratch and page rustle, which you can mute.
+- **One shared book.** Pages are stored in Supabase. The book opens on the latest page, new pages appear for everyone in real time, and the pen writes them while you watch.
+- **One page each.** Each browser gets one page, with at most 3 pages per network per day. Links and hateful words are blocked. The page number is assigned by the database, and writing stops at page 500.
+- **Quote + goal.** The quote goes at the top, your goal sits under a printed "My goal" label, and your name or `@handle` is signed below the quote.
+- **Handwriting styles:**
+  - **Script:** a single-stroke font, so the pen traces every letter.
+  - **Caveat, Cedarville Cursive and Oswald:** the pen sweeps along each word as the ink appears.
+  - **Hindi:** any page with Hindi text switches to **Kalam** automatically.
+- **Type or speak.**
+  - The mic has an EN / हिं switch.
+  - Say "quote by *name*" and "my goal is …" to fill those fields.
+  - Paste an `x.com/…/status/…` link and the handle is filled in for you.
+- **Share your page.** When you're done, you get "You wrote page N" with **Share on X** and **Copy link**. Links like `#p137` open straight to that page.
+- **Get around 500 pages.** Use the arrows or ← → keys, click a page's outer edge, or click the page label (or press `G`) to jump to a number. The page stacks thicken and thin as you move through the book.
+- **Moderation.** Anyone can report a page. A page reported from 5 different networks is hidden automatically, and it shows as "torn out" until you restore it.
 
-## Run it
+## Setup
 
-No build step and no dependencies to install. Three.js is vendored in `vendor/`. Serve the folder with any static server:
+1. **Database.** In Supabase, open SQL Editor → New query, paste [`supabase/setup.sql`](supabase/setup.sql) and run it. It's safe to run again.
+2. **Keys.** `src/backend.js` holds the project URL and the *publishable* key. That key is meant to be public, so it's safe in the browser. Never put a secret or `service_role` key in this repo.
+3. **Run locally.** There's no build step:
+   ```bash
+   python3 -m http.server 8000   # then open http://localhost:8000
+   ```
+4. **Deploy.** Live at **https://quotegoalbook.vercel.app** on Vercel. It's a static site with no build command, so Vercel serves the repo root as-is and redeploys on every push to `main`. Voice input needs `https://` or `localhost`.
 
-```bash
-python3 -m http.server 8000
-# or: npx serve .
-```
+### Moderating pages
 
-Then open <http://localhost:8000>.
-
-Opening `index.html` straight from disk won't work, because ES modules and `fetch` need a server.
-
-Voice input uses the Web Speech API, which works in Chrome, Edge and Safari. It needs `https://` or `localhost`.
-
-## Deploy to GitHub Pages
-
-Settings → Pages → *Deploy from a branch* → `main` / root. The site works as-is.
+- **Hide a page:** open the `pages` table in Supabase and set `hidden = true` for that row. It then shows as "This page was torn out." Set it back to `false` to restore it.
+- **Block more words:** run `insert into private.blocked_words values ('word', 'word');`. Use `'part'` as the second value to block the text anywhere inside a word.
+- **Nothing raw is stored.** For the limits, only salted hashes of browser IDs and IPs are kept, never the IPs themselves.
 
 ## How it's built
 
 | File | What it does |
 | --- | --- |
+| `src/backend.js` | Supabase REST calls (read pages, `write_page`, `report_page`), Realtime with a polling fallback |
 | `src/scene.js` | Renderer, lamp-lit walnut desk, ink bottle, camera controls |
-| `src/book.js` | Hardcover boards, curved page surfaces, page stacks, ribbon, and the bending page-turn mesh |
-| `src/pen.js` | Fountain pen and cap built from lathe profiles (the pen's origin is the nib tip) |
-| `src/handwriting.js` | Loads the stroke fonts, wraps and sizes the quote to fit the page, smooths the strokes and draws the ink |
-| `src/writer.js` | Steps the pen through the strokes over time and draws the ink as it goes |
-| `src/paper.js` | Procedural paper, printed page furniture and per-page canvas textures |
-| `src/voice.js` | Speech recognition and spoken-punctuation cleanup |
-| `src/audio.js` | Web Audio scratch and page-flip sounds |
-| `src/main.js` | Ties it together: page turning, camera moves, pen animation, UI |
+| `src/book.js` | Hardcover boards, curved pages, page stacks that grow with progress, ribbon, page-turn mesh |
+| `src/pen.js` | Fountain pen and cap built from lathe profiles |
+| `src/handwriting.js` | Page layout (quote, author, goal) and the single-stroke Script engine |
+| `src/typed.js` | Outline-font hands: browser text shaping (Hindi included) and the word-by-word pen sweep |
+| `src/writer.js` | Steps the pen through strokes over time and draws the ink |
+| `src/paper.js` | Procedural paper, printed page furniture, per-page canvas textures |
+| `src/voice.js` | Speech recognition (English and Hindi) and spoken punctuation, author and goal |
+| `src/main.js` | Page turning, camera moves, live pages, the writing dock, sharing |
+| `supabase/setup.sql` | Tables, row-level security, the write/report functions, limits and the word filter |
 
 ## Credits
 
 - [Three.js](https://threejs.org) r187, MIT license (`vendor/three/LICENSE`).
-- Handwriting fonts: EMS Allure, EMS Felix and EMS Readability Italic by Sheldon B. Michaels, converted to SVG by Windell H. Oskay. They are derived from Allura, Felipa and Source Sans Pro and are licensed under the SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). The glyph outlines are unchanged and have been converted to JSON for this project.
+- Fonts are licensed under the SIL Open Font License 1.1 (`assets/fonts/OFL.txt`):
+  - **Script:** EMS Allure by Sheldon B. Michaels, derived from Allura, converted to stroke data.
+  - **Caveat, Cedarville Cursive, Oswald and Kalam:** from Google Fonts, subset to the characters the book uses.
+- Live updates use [supabase-js](https://github.com/supabase/supabase-js), loaded from jsDelivr when the page opens.
